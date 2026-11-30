@@ -19,6 +19,7 @@ library(tidyr)
 library(dplyr)
 library(ggplot2)
 library(nlme)
+library(patchwork)
 ```
 
 # \textit{Pop-PKPD: Intro to Non-Linear Mixed Effect Models}
@@ -90,7 +91,8 @@ dapa <- dapa %>% mutate(
 
 The data used in this work is a simulated version of the FDA's 2013 dapagliflozin study [@fda_dapagliflozin_clinpharm_2013] via Devin Pastoor's [GitHub](https://github.com/dpastoor/PKPDdatasets). This data contains columns for `COBS` - the observed concentration, `TAD` - time after dose, `AMT` - the dose of drug administered, and covariates for `AGE`, `WEIGHT`, and `GENDER`.
 
-```{r plot-data, fig.pos = "H", fig.align='center', fig.cap="Spaghetti Plot for Dapa Data"}
+```{r plot-data, fig.pos = "H", fig.cap="Spaghetti Plot for Dapa Data"}
+
 ggplot(data = dapa, aes(x = TAD, y = COBS)) +
   geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") + 
   # geom_point(alpha = 0.4, size = 1.5, color = "steelblue") + 
@@ -114,7 +116,39 @@ As can be seen in Figure \ref{fig:plot-data}, there were two different methods o
 
 Due to computational instability, observed concentrations of 0 (seen at $t = 0$ for each subject) were buffered with an error term of 10E-4 to allow the non-linear solver to converge.
 
+\onecolumn
+
 ## Methods
+
+\begin{align*}
+  Y_{Bolus}^i &\approx \frac{D}{V_d^i}\exp \bigg( -\frac{CL(\vec{X})}{V_d^i} t \bigg) \\
+  Y_{Oral}^i &\approx \frac{F \cdot D \cdot k_a}{V_d^i \cdot k_a - CL(\vec{X})} \bigg( e^{-\frac{CL(\vec{X})}{ V_d^i}t} - e^{-k_a t} \bigg) \\
+  CL(\vec{X}) &= \theta_1 + \theta_2 X_{Age} + \theta_3 X_{Wt} +\theta_4 X_{Sex} \\
+  V_d^i &\sim \mathcal{N}(\beta_V, \sigma^2_V)
+\end{align*}
+
+\begin{align*}
+  Y_{Bolus} &\approx \frac{D}{V_d}\exp \bigg( -k_e t \bigg) \\
+  Y_{Oral} &\approx \frac{F \cdot D \cdot k_a}{V_d \cdot (k_a - k_e)} \bigg( e^{-k_e t} - e^{-k_a t} \bigg)
+\end{align*}
+
+
+\begin{align*}
+  \eta^i = \beta_0 &+ \beta_1 t + \beta_2 X_{trt} + \beta_3 (t \times X_{trt}) \\
+  &+ \beta_4 X_{Age} + \beta_5 X_{Wt} + \beta_6 X_{Sex} + b_{0i} + b_{1i} t \\
+  &\text{Where } g(Y^i) = \log(Y^i) = \eta^i + \varepsilon^i \text{ is a log-transformation} \\
+  Y^i = \beta_0 &+ \beta_1 t + \beta_2 t^2 + \beta_3 t^3 \\
+  &+ \beta_4 (t \times X_{trt}) + \beta_5 (t^2 \times X_{trt}) + \beta_6 (t^3 \times X_{trt}) \\
+  &+ \beta_7 X_{Age} + \beta_8 X_{Wt} + \beta_9 X_{Sex} \\
+  &+ \sum_{k=1}^{p} \beta_{9+k} s_k^3 + \sum_{k=1}^{p} \gamma_{k} (s_k^3 \times X_{trt})  \\
+  &+ b_{0i} + b_{1i} t + \varepsilon^i \\
+  &\text{Where } s_k = max(0, x - \xi_k), \xi_k \text{ are knot locations.}
+\end{align*}
+
+\begin{gather}
+\begin{pmatrix} b_{0i} \\ b_{1i} \end{pmatrix} \sim \mathcal{N}\left( \begin{pmatrix} 0 \\ 0 \end{pmatrix}, \begin{pmatrix} \sigma_{b_0}^2 & \rho \sigma_{b_0}\sigma_{b_1} \\ \rho \sigma_{b_0}\sigma_{b_1} & \sigma_{b_1}^2 \end{pmatrix} \right)
+\end{gather}
+
 
 ### TODO
 
@@ -198,8 +232,10 @@ comp_df %>%
   )
 ```
 
-```{r plot-predictions, fig.pos="H", fig.cap="BLUPs/EBEs for Linear and Non-linear models"}
-ggplot(data = dapa, aes(x = TAD, y = predLin)) +
+Now referencing \ref{fig:plot-predictions}, ...
+
+```{r plot-predictions, fig.pos="H", fig.height=10, fig.width=7, fig.cap="BLUPs/EBEs for Linear and Non-linear models"}
+p1 <- ggplot(data = dapa, aes(x = TAD, y = predLin)) +
   geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") + 
   stat_summary(aes(group=TREATMENT, color=as.factor(TREATMENT)), fun=mean, geom="line", linewidth=1.2) +
   scale_color_brewer(palette="Set2") +
@@ -215,7 +251,7 @@ ggplot(data = dapa, aes(x = TAD, y = predLin)) +
     subtitle = "Linear Model (Time as Factor)"
   )
 
-ggplot(data = dapa, aes(x = TAD, y = predNL)) +
+p2 <- ggplot(data = dapa, aes(x = TAD, y = predNL)) +
   geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") + 
   stat_summary(aes(group=TREATMENT, color=as.factor(TREATMENT)), fun=mean, geom="line", linewidth=1.2) +
   scale_color_brewer(palette="Set2") +
@@ -230,6 +266,11 @@ ggplot(data = dapa, aes(x = TAD, y = predNL)) +
     title = "Predicted Concentration Over Time by Subject",
     subtitle = "Non-Linear Model (Continuous Time)"
   )
+
+# Combine side-by-side with a single shared legend at the bottom
+(p1 / p2) + 
+  plot_layout(guides = "collect") & 
+  theme(legend.position = "bottom")
 ```
 
 ## Conclusion

@@ -6,9 +6,11 @@ output: html_document
 ```{r}
 library(nlme)
 library(lme4)
+library(splines)
 library(ggplot2)
 library(dplyr)
 library(tidyr)
+library(kableExtra)
 
 library(pharmaverseadam)
 library(pharmaversesdtm)
@@ -82,7 +84,8 @@ ggplot(data = aht1, aes(x = TIME, y = DBP)) +
 ggplot(data = dapa, aes(x = TAD, y = COBS)) +
   geom_line(aes(group = interaction(ID, OCC)), alpha = 0.4, color = "gray") + 
   # geom_point(alpha = 0.4, size = 1.5, color = "steelblue") + 
-  stat_summary(aes(group=OCC, color=as.factor(OCC)), fun=mean, geom="line", linewidth=1.2) +
+  stat_summary(aes(group=OCC, color=as.factor(OCC)), fun=mean, alpha = 0.6,
+               geom="line", linewidth=1) +
   scale_color_brewer(palette="Set2") +
   theme_minimal() +
   labs(
@@ -213,120 +216,308 @@ dapa <- dapa %>%
   arrange(ID, OCC, TAD) %>% # Global chronological sort first
   group_by(ID, OCC) %>%     # Group by subject and occasion
   mutate(
-    # 1. Convert 0s to NA for both columns
+    # Convert 0s to NA for both columns
     AMT_IV_clean = na_if(AMT_IV, 0),
     AMT_Oral_clean = na_if(AMT_ORAL, 0),
     
-    # 2. Pick whichever route has the active dose at t = 0
     D_raw = coalesce(AMT_IV_clean, AMT_Oral_clean)
   ) %>%
-  # 3. Propagate that initial dose down to all subsequent TAD rows
+  # Propagate that initial dose down to all subsequent TAD rows
   fill(D_raw, .direction = "down") %>%
-  # 4. Finalize D (defaulting to 0 if neither route was given)
   mutate(D = coalesce(D_raw, 0)) %>%
-  # 5. Clean up temporary working columns
+  # Clean up temporary working columns
   select(-AMT_IV_clean, -AMT_Oral_clean, -D_raw) %>%
   ungroup()
 
-dapa <- dapa %>% mutate(TADf = as.factor(TAD)) 
+# Create new columns for modeling/labeling
+dapa <- dapa %>% mutate(
+  TADf = as.factor(TAD),
+  TREATMENT = paste0(FORMULATION, ": ", D, " ug"),
+  GENDER_NUM = as.numeric(GENDER)
+)
 ```
 
 
-```{r dapa-models}
-# dapaLin <- lmer(log(COBS_adj) ~ TAD + I(TAD^2)*OCC + AGE + WEIGHT + GENDER + (1 + TAD + I(TAD^2)|ID), 
-#                 data=dapa)
+```{r dapa-models, fig.height=8, fig.width=9}
+library(patchwork)
 
-dapaLin <- lme(COBS_adj ~ TADf*OCC + AGE + WEIGHT + GENDER,
-               random = ~ (1 + TAD)|ID, data=dapa,
-               control = lmeControl(maxIter = 200, msMaxIter = 200, opt = "optim"))
+# ==============================================================================
+# 1. SPLIT DATASETS BY FORMULATION
+# ==============================================================================
+dapaIV   <- dapa %>% filter(FORMULATION == "IV")
+dapaOral <- dapa %>% filter(FORMULATION == "ORAL")
 
-summary(dapaLin)
-AIC(dapaLin)
+# ==============================================================================
+# 2. IV FORMULATION WORKFLOW
+# ==============================================================================
+knotsIV <- c(1, 5)
 
-dapa$predLin <- predict(dapaLin)
-# dapa$predLin <- pmin(dapa$predLin, 10000)
-
-# use NLMM from textbook for IV: Y = D/V exp{-(\theta_0 + \theta_1 Age_i)*t/V}
-# need more parameters for Oral (Absorption)
-dapaNL <- nlme(
-  model = COBS ~ ifelse(
-    FORMULATION == "IV",
-    (D / V) * exp(-(theta1 + theta2 * AGE) * TAD / V),
-    (F * D * ka / (V * (ka - (theta1 + theta2 * AGE) / V))) * 
-      (exp(-((theta1 + theta2 * AGE) / V) * TAD) - exp(-ka * TAD))
-  ),
-
-  fixed = ka + F + theta1 + theta2 + V ~ 1,
-  random = pdDiag(theta1 + theta2 + V ~ 1),
-  groups = ~ ID,
-  start = c(ka = 1.5, F = 0.8, theta1 = 1.2, theta2 = 0.01, V = 40.0),
-  data = dapa
+# --- IV Linear Mixed-Effects Model ---
+dapaLinIVSpline <- lmer(
+  COBS_adj ~ bs(TAD, knots = knotsIV) * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
+  data = dapaIV,
+  REML = F
 )
+summary(dapaLinIVSpline)
+AIC(dapaLinIVSpline)
 
-summary(dapaNL)
-AIC(dapaNL)
+dapaIV$predLinSpline <- predict(dapaLinIVSpline)
 
-dapa$predNL <- predict(dapaNL)
+dapaLinIVLog <- lmer(
+  log(COBS_adj) ~ TAD * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
+  data = dapaIV,
+  REML = F
+)
+summary(dapaLinIVLog)
+AIC(dapaLinIVLog)
 
-dapa$sqeLin <- (dapa$COBS_adj - dapa$predLin)^2
-dapa$sqeNL <- (dapa$COBS_adj - dapa$predNL)^2
-dapa$ss <- (dapa$COBS_adj - mean(dapa$COBS_adj))^2
+# include bias correction term in predictions from log-scale
+smear <- mean(exp(resid(dapaLinIVLog)))
+dapaIV$predLinLog <- exp(predict(dapaLinIVLog) + smear)
 
-rmseLin <- sqrt(mean(dapa$sqeLin))
-rmseNL <- sqrt(mean(dapa$sqeNL))
+# --- IV Non-Linear Mixed-Effects Model (1-Compartment IV Bolus) ---
+pkNL_IV <- function(D, TAD, AGE, WEIGHT, GENDER, V, theta1, theta2, theta3, theta4) {
+  CL <- theta1 + theta2 * (AGE - 40) + theta3 * (WEIGHT - 70) + theta4 * GENDER
+  (D / V) * exp(-(CL / V) * TAD)
+}
 
-r2Lin <- 1 - sum(dapa$sqeLin)/sum(dapa$ss) 
-r2NL <- 1 - sum(dapa$sqeNL)/sum(dapa$ss) 
+dapaNL_IV <- nlme(
+  model   = COBS ~ pkNL_IV(D, TAD, AGE, WEIGHT, GENDER_NUM, V, theta1, theta2, theta3, theta4),
+  fixed   = theta1 + theta2 + theta3 + theta4 + V ~ 1,
+  random  = pdDiag(V ~ 1),
+  groups  = ~ ID,
+  start   = c(theta1 = 1, theta2 = 0, theta3 = 0, theta4 = 0, V = 40),
+  data    = dapaIV,
+  method  = "ML",
+  control = nlmeControl(pnlsTol = 0.01, maxIter = 200, msMaxIter = 200)
+)
+summary(dapaNL_IV)
+AIC(dapaNL_IV)
 
-data.frame(Linear.Model = c(RMSE = rmseLin, R.squared = r2Lin), 
-           NonLinear.Model = c(RMSE = rmseNL, R.squared = r2NL))
+dapaIV$predNL <- predict(dapaNL_IV)
 
-
-ggplot(data = dapa, aes(x = TAD, y = COBS)) +
-  geom_line(aes(group = interaction(ID, OCC)), alpha = 0.4, color = "gray") + 
-  # geom_point(alpha = 0.4, size = 1.5, color = "steelblue") + 
-  stat_summary(aes(group=OCC, color=as.factor(OCC)), fun=mean, geom="line", linewidth=1.2) +
-  scale_color_brewer(palette="Set2") +
-  theme_minimal() +
-  labs(
-    x = "Time After Dose",
-    y = "Concentration",
-    color = "Treatment Arm",
-    title = "Spaghetti Plot of Concentration Over Time by Subject",
-    subtitle = "Mean Trajectories by Treatment"
+# --- IV Performance Metrics ---
+metricsIV <- data.frame(
+  Log.Linear.Model = c(
+    AIC       = "-",
+    RMSE      = sqrt(mean((dapaIV$COBS_adj - dapaIV$predLinLog)^2)),
+    R.squared = 1 - sum((dapaIV$COBS_adj - dapaIV$predLinLog)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2)
+  ),
+  Linear.Spline.Model = c(
+    AIC       = AIC(dapaLinIVSpline),
+    RMSE      = sqrt(mean((dapaIV$COBS_adj - dapaIV$predLinSpline)^2)),
+    R.squared = 1 - sum((dapaIV$COBS_adj - dapaIV$predLinSpline)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2)
+  ),
+  NonLinear.Model = c(
+    AIC       = AIC(dapaNL_IV),
+    RMSE      = sqrt(mean((dapaIV$COBS_adj - dapaIV$predNL)^2)),
+    R.squared = 1 - sum((dapaIV$COBS_adj - dapaIV$predNL)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2)
   )
+)
+print(metricsIV)
 
-ggplot(data = dapa, aes(x = TAD, y = predLin)) +
-  geom_line(aes(group = interaction(ID, OCC)), alpha = 0.4, color = "gray") + 
-  # geom_point(alpha = 0.4, size = 1.5, color = "steelblue") + 
-  stat_summary(aes(group=OCC, color=as.factor(OCC)), fun=mean, geom="line", linewidth=1.2) +
-  scale_color_brewer(palette="Set2") +
-  theme_minimal() +
-  labs(
-    x = "Time After Dose",
-    y = "Predicted Concentration",
-    color = "Treatment Arm",
-    title = "Predicted Concentration Over Time by Subject",
-    subtitle = "Mean Trajectories by Treatment - Linear Model"
-  )
+# ==============================================================================
+# 3. ORAL FORMULATION WORKFLOW
+# ==============================================================================
+knotsOral <- c(0.5, 2, 5, 10)
+# --- Oral Linear Mixed-Effects Model ---
+dapaLinOralSpline <- lmer(
+  COBS_adj ~ bs(TAD, knots = knotsOral) * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
+  data = dapaOral,
+  REML = F
+)
+summary(dapaLinOralSpline)
+AIC(dapaLinOralSpline)
 
-ggplot(data = dapa, aes(x = TAD, y = predNL)) +
-  geom_line(aes(group = interaction(ID, OCC)), alpha = 0.4, color = "gray") + 
-  # geom_point(alpha = 0.4, size = 1.5, color = "steelblue") + 
-  stat_summary(aes(group=OCC, color=as.factor(OCC)), fun=mean, geom="line", linewidth=1.2) +
-  scale_color_brewer(palette="Set2") +
-  theme_minimal() +
-  labs(
-    x = "Time After Dose",
-    y = "Predicted Concentration",
-    color = "Treatment Arm",
-    title = "Predicted Concentration Over Time by Subject",
-    subtitle = "Mean Trajectories by Treatment - Non-Linear Model"
+dapaOral$predLinSpline <- predict(dapaLinOralSpline)
+
+dapaLinOralLog <- lmer(
+  log(COBS_adj) ~ TAD * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
+  data = dapaOral,
+  REML = F
+)
+summary(dapaLinOralLog)
+AIC(dapaLinOralLog)
+
+
+# include bias correction term in predictions from log-scale
+smear <- mean(exp(resid(dapaLinOralLog)))
+dapaOral$predLinLog <- exp(predict(dapaLinOralLog) + smear)
+
+# --- Oral Non-Linear Mixed-Effects Model (1-Compartment First-Order Absorption) ---
+pkNL_Oral <- function(D, TAD, AGE, WEIGHT, GENDER, ka, V, theta1, theta2, theta3, theta4) {
+  CL <- theta1 + theta2 * (AGE - 40) + theta3 * (WEIGHT - 70) + theta4 * GENDER
+  (D * ka / (V * ka - CL)) * (exp(-(CL / V) * TAD) - exp(-ka * TAD))
+}
+
+dapaNL_Oral <- nlme(
+  model   = COBS ~ pkNL_Oral(D, TAD, AGE, WEIGHT, GENDER_NUM, ka, V, theta1, theta2, theta3, theta4),
+  fixed   = ka + theta1 + theta2 + theta3 + theta4 + V ~ 1,
+  random  = pdDiag(V ~ 1),
+  groups  = ~ ID,
+  start   = c(ka = 1, theta1 = 1, theta2 = 0, theta3 = 0, theta4 = 0, V = 50),
+  data    = dapaOral,
+  method  = "ML",
+  control = nlmeControl(pnlsTol = 0.01, maxIter = 200, msMaxIter = 200)
+)
+summary(dapaNL_Oral)
+AIC(dapaNL_Oral)
+
+dapaOral$predNL <- predict(dapaNL_Oral)
+
+# --- Oral Performance Metrics ---
+metricsOral <- data.frame(
+  Log.Linear.Model = c(
+    AIC       = "-",
+    RMSE      = sqrt(mean((dapaOral$COBS_adj - dapaOral$predLinLog)^2)),
+    R.squared = 1 - sum((dapaOral$COBS_adj - dapaOral$predLinLog)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2)
+  ),
+  Linear.Spline.Model = c(
+    AIC       = AIC(dapaLinOralSpline),
+    RMSE      = sqrt(mean((dapaOral$COBS_adj - dapaOral$predLinSpline)^2)),
+    R.squared = 1 - sum((dapaOral$COBS_adj - dapaOral$predLinSpline)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2)
+  ),
+  NonLinear.Model = c(
+    AIC       = AIC(dapaNL_Oral),
+    RMSE      = sqrt(mean((dapaOral$COBS_adj - dapaOral$predNL)^2)),
+    R.squared = 1 - sum((dapaOral$COBS_adj - dapaOral$predNL)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2)
   )
+)
+print(metricsOral)
+
+# ==============================================================================
+# 4. PLOTTING HELPER & SEPARATE FORMULATION PLOTS
+# ==============================================================================
+plot_traj <- function(df, y_col, title_txt, subtitle_txt) {
+  ggplot(data = df, aes(x = TAD, y = .data[[y_col]])) +
+    geom_line(aes(group = interaction(ID, OCC)), alpha = 0.4, color = "gray") +
+    stat_summary(aes(group = OCC, color = as.factor(OCC)), fun = mean, geom = "line", linewidth = 1.2) +
+    scale_color_brewer(palette = "Set2") +
+    theme_minimal() +
+    labs(
+      x        = "Time After Dose",
+      y        = "Concentration",
+      color    = "Treatment Arm",
+      title    = title_txt,
+      subtitle = subtitle_txt
+    )
+}
+
+# --- IV Plots ---
+p_iv_obs    <- plot_traj(dapaIV, "COBS",    "IV: Observed Concentration",
+                         "Mean Trajectories by Treatment")
+p_iv_spline <- plot_traj(dapaIV, "predLinSpline", "IV: Linear Spline Model Predictions",
+                         paste0("Cubic Spline (Knots = ", paste(knotsIV, collapse = ", "), ")"))
+p_iv_loglin <- plot_traj(dapaIV, "predLinLog", "IV: Log-Linear Model Predictions",
+                         "Log-Transformed Linear Model")
+p_iv_nl     <- plot_traj(dapaIV, "predNL",  "IV: Non-Linear Predictions",
+                         "1-Cpt IV Bolus NLME")
+
+((p_iv_obs + p_iv_nl) / (p_iv_loglin + p_iv_spline)) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+# --- Oral Plots ---
+p_oral_obs    <- plot_traj(dapaOral, "COBS", "Oral: Observed Concentration",
+                           "Mean Trajectories by Treatment")
+p_oral_spline <- plot_traj(dapaOral, "predLinSpline", "Oral: Linear Model Predictions", 
+                           paste0("Cubic Spline (Knots = ", 
+                                  paste(knotsOral, collapse = ", "), ")"))
+p_oral_loglin <- plot_traj(dapaOral, "predLinLog", "Oral: Log-Linear Model Predictions",
+                           "Log-Transformed Linear Model")
+p_oral_nl     <- plot_traj(dapaOral, "predNL",  "Oral: Non-Linear Predictions",
+                           "1-Cpt First-Order Absorption NLME")
+
+((p_oral_obs + p_oral_nl) / (p_oral_loglin + p_oral_spline)) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
 
 ```
 
 ```{r}
+# 1. Build metricsOral with formatted strings so AIC = "-" doesn't ruin numeric rounding
+fmt_num <- function(x, digits = 2) formatC(x, format = "f", digits = digits)
 
+metricsOral <- data.frame(
+  Metric = c("AIC", "$\\sqrt{MSE}$", "$R^2$"),
+  `Log-Linear Model` = c(
+    "-",
+    fmt_num(sqrt(mean((dapaOral$COBS_adj - dapaOral$predLinLog)^2)), 2),
+    fmt_num(1 - sum((dapaOral$COBS_adj - dapaOral$predLinLog)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2), 4)
+  ),
+  `Linear Spline Model` = c(
+    fmt_num(AIC(dapaLinOralSpline), 1),
+    fmt_num(sqrt(mean((dapaOral$COBS_adj - dapaOral$predLinSpline)^2)), 2),
+    fmt_num(1 - sum((dapaOral$COBS_adj - dapaOral$predLinSpline)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2), 4)
+  ),
+  `Non-Linear Model` = c(
+    fmt_num(AIC(dapaNL_Oral), 1),
+    fmt_num(sqrt(mean((dapaOral$COBS_adj - dapaOral$predNL)^2)), 2),
+    fmt_num(1 - sum((dapaOral$COBS_adj - dapaOral$predNL)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2), 4)
+  ),
+  check.names = FALSE
+)
+
+# 2. Render publication-quality table (LaTeX/PDF & HTML compatible)
+metricsOral %>%
+  kable(
+    booktabs  = TRUE,
+    escape    = FALSE,   # Allows "$R^2$" math rendering in LaTeX
+    align     = c("l", "r", "r", "r"),
+    caption   = "Model Performance Comparison for Oral Dapagliflozin"
+  ) %>%
+  kable_styling(
+    latex_options = c("striped", "hold_position"),
+    full_width    = FALSE,
+    position      = "center"
+  ) %>%
+  row_spec(0, bold = TRUE) %>%
+  footnote(
+    general = "AIC is omitted for the log-linear model because its likelihood is evaluated on the log-transformed scale.",
+    general_title = "Note: ",
+    footnote_as_chunk = TRUE
+  )
+```
+
+```{r}
+metricsIV <- data.frame(
+  Metric = c("AIC", "$\\sqrt{MSE}$", "$R^2$"),
+  `Log-Linear Model` = c(
+    "-",
+    fmt_num(sqrt(mean((dapaIV$COBS_adj - dapaIV$predLinLog)^2)), 2),
+    fmt_num(1 - sum((dapaIV$COBS_adj - dapaIV$predLinLog)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2), 4)
+  ),
+  `Linear Spline Model` = c(
+    fmt_num(AIC(dapaLinIVSpline), 1),
+    fmt_num(sqrt(mean((dapaIV$COBS_adj - dapaIV$predLinSpline)^2)), 2),
+    fmt_num(1 - sum((dapaIV$COBS_adj - dapaIV$predLinSpline)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2), 4)
+  ),
+  `Non-Linear Model` = c(
+    fmt_num(AIC(dapaNL_IV), 1),
+    fmt_num(sqrt(mean((dapaIV$COBS_adj - dapaIV$predNL)^2)), 2),
+    fmt_num(1 - sum((dapaIV$COBS_adj - dapaIV$predNL)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2), 4)
+  ),
+  check.names = FALSE
+)
+
+# 2. Render publication-quality table (LaTeX/PDF & HTML compatible)
+metricsIV %>%
+  kable(
+    booktabs  = TRUE,
+    escape    = FALSE,   # Allows "$R^2$" math rendering in LaTeX
+    align     = c("l", "r", "r", "r"),
+    caption   = "Model Performance Comparison for IV Dapagliflozin"
+  ) %>%
+  kable_styling(
+    latex_options = c("striped", "hold_position"),
+    full_width    = FALSE,
+    position      = "center"
+  ) %>%
+  row_spec(0, bold = TRUE) %>%
+  footnote(
+    general = "AIC is omitted for the log-linear model because its likelihood is evaluated on the log-transformed scale.",
+    general_title = "Note: ",
+    footnote_as_chunk = TRUE
+  )
 ```
 
