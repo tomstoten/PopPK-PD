@@ -14,11 +14,14 @@ csl: vancouver.csl
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = F)
 
-library(kableExtra) # load for tables
+library(kableExtra)
 library(tidyr)
 library(dplyr)
 library(ggplot2)
+library(latex2exp)
 library(nlme)
+library(lme4)
+library(splines)
 library(patchwork)
 ```
 
@@ -82,16 +85,28 @@ dapa <- dapa %>%
   ungroup()
 
 # Create new columns for modeling/labeling
-dapa <- dapa %>% mutate(
-  TADf = as.factor(TAD),
-  TREATMENT = paste0(FORMULATION, ": ", D, " ug"),
-  GENDER_NUM = as.numeric(GENDER)
-)
+dapa <- dapa %>% 
+  mutate(
+    ITAD = 1 / TAD,
+    LTAD = log(TAD),
+    TADf = as.factor(TAD),
+    ADM = as.factor(FORMULATION),
+    TREATMENT = factor(paste0(FORMULATION, ": ", D / 1000, " mg"), 
+                       levels = c("IV: 5 mg", "ORAL: 5 mg", 
+                                  "ORAL: 10 mg", "ORAL: 25 mg")),
+    D_s = D / 10000,
+    GENDER_NUM = as.numeric(GENDER),
+    AGE_c = AGE - mean(AGE),
+    WEIGHT_c  = WEIGHT - mean(WEIGHT)
+  ) %>%
+  filter(
+    TAD > 0, COBS > 0
+  )
 ```
 
 The data used in this work is a simulated version of the FDA's 2013 dapagliflozin study [@fda_dapagliflozin_clinpharm_2013] via Devin Pastoor's [GitHub](https://github.com/dpastoor/PKPDdatasets). This data contains columns for `COBS` - the observed concentration, `TAD` - time after dose, `AMT` - the dose of drug administered, and covariates for `AGE`, `WEIGHT`, and `GENDER`.
 
-```{r plot-data, fig.pos = "H", fig.cap="Spaghetti Plot for Dapa Data"}
+```{r plot-data, fig.width=4, fig.height=4, dpi=300, fig.pos = "H", fig.cap="Spaghetti Plot for Dapa Data"}
 
 ggplot(data = dapa, aes(x = TAD, y = COBS)) +
   geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") + 
@@ -102,6 +117,7 @@ ggplot(data = dapa, aes(x = TAD, y = COBS)) +
   theme(
     legend.position = "bottom"
   ) +
+  guides(color = guide_legend(nrow = 2)) +
   labs(
     x = "Time After Dose (Hours)",
     y = "Concentration (ug/L)",
@@ -112,48 +128,19 @@ ggplot(data = dapa, aes(x = TAD, y = COBS)) +
 
 ```
 
-As can be seen in Figure \ref{fig:plot-data}, there were two different methods of administration: IV Bolus and Oral; 
+This data contains $N = 24$ subjects, each of whom have 15 observations for each of the four treatment arms, resulting in $1440$ observations total. The treatment arms include an IV bolus with a dose of 5mg, and three oral administrations with doses 5mg, 10mg, and 25mg. The time after dose (TAD) is recorded in hours and consistently aligned for all subjects on an uneven grid: (0.05, 0.35, 0.5, 0.75, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24).
 
-Due to computational instability, observed concentrations of 0 (seen at $t = 0$ for each subject) were buffered with an error term of 10E-4 to allow the non-linear solver to converge.
+As can be seen in Figure \ref{fig:plot-data}, there are two different concentration profiles; the IV bolus exhibits an instantaneous maximum concentration followed by an exponential decay, while the Oral profiles show clear absorption and decay phases. 
 
-\onecolumn
+Due to computational instability, observed concentrations of 0 (seen at $t = 0$ for each subject) were dropped from the data to allow for well-specified log-transformations and log-time terms.
 
 ## Methods
 
-\begin{align*}
-  Y_{Bolus}^i &\approx \frac{D}{V_d^i}\exp \bigg( -\frac{CL(\vec{X})}{V_d^i} t \bigg) \\
-  Y_{Oral}^i &\approx \frac{F \cdot D \cdot k_a}{V_d^i \cdot k_a - CL(\vec{X})} \bigg( e^{-\frac{CL(\vec{X})}{ V_d^i}t} - e^{-k_a t} \bigg) \\
-  CL(\vec{X}) &= \theta_1 + \theta_2 X_{Age} + \theta_3 X_{Wt} +\theta_4 X_{Sex} \\
-  V_d^i &\sim \mathcal{N}(\beta_V, \sigma^2_V)
-\end{align*}
-
-\begin{align*}
-  Y_{Bolus} &\approx \frac{D}{V_d}\exp \bigg( -k_e t \bigg) \\
-  Y_{Oral} &\approx \frac{F \cdot D \cdot k_a}{V_d \cdot (k_a - k_e)} \bigg( e^{-k_e t} - e^{-k_a t} \bigg)
-\end{align*}
-
-
-\begin{align*}
-  \eta^i = \beta_0 &+ \beta_1 t + \beta_2 X_{trt} + \beta_3 (t \times X_{trt}) \\
-  &+ \beta_4 X_{Age} + \beta_5 X_{Wt} + \beta_6 X_{Sex} + b_{0i} + b_{1i} t \\
-  &\text{Where } g(Y^i) = \log(Y^i) = \eta^i + \varepsilon^i \text{ is a log-transformation} \\
-  Y^i = \beta_0 &+ \beta_1 t + \beta_2 t^2 + \beta_3 t^3 \\
-  &+ \beta_4 (t \times X_{trt}) + \beta_5 (t^2 \times X_{trt}) + \beta_6 (t^3 \times X_{trt}) \\
-  &+ \beta_7 X_{Age} + \beta_8 X_{Wt} + \beta_9 X_{Sex} \\
-  &+ \sum_{k=1}^{p} \beta_{9+k} s_k^3 + \sum_{k=1}^{p} \gamma_{k} (s_k^3 \times X_{trt})  \\
-  &+ b_{0i} + b_{1i} t + \varepsilon^i \\
-  &\text{Where } s_k = max(0, x - \xi_k), \xi_k \text{ are knot locations.}
-\end{align*}
-
-\begin{gather}
-\begin{pmatrix} b_{0i} \\ b_{1i} \end{pmatrix} \sim \mathcal{N}\left( \begin{pmatrix} 0 \\ 0 \end{pmatrix}, \begin{pmatrix} \sigma_{b_0}^2 & \rho \sigma_{b_0}\sigma_{b_1} \\ \rho \sigma_{b_0}\sigma_{b_1} & \sigma_{b_1}^2 \end{pmatrix} \right)
-\end{gather}
+In order to model between-subject differences 
 
 
 ### TODO
 
-- Try splines/transforms for linear model
-- Try PKPD joint model (look up what Matt was talking about with "cheating")
 - Include some interpretations of parameters, nothing comprehensive
 - Discuss peak behavior (find max/argmax for uptakes)
 
@@ -161,13 +148,66 @@ The IV treatment arm demonstrates an initial peak concentration followed by an e
 
 To compare the efficacy of these NLMM to standard generalized LMM, both fixed effects and random effects are included into both model types. For the linear model, time is included as a factor for the fixed effect with an interaction on the treatment arm, and as continuous for a random slope component; covariates for age, weight, and gender were included as fixed effects. In the non-linear model, $V_d$ and $CL$ were included as random effects, with $CL_i$ itself modeled via the age, weight, 
 
-```{r run-models}
-dapaLin <- lme(COBS_adj ~ TADf*OCC + AGE + WEIGHT + GENDER,
-               random = ~ (1 + TAD)|ID, data=dapa,
-               method = "ML",
-               control = lmeControl(maxIter = 200, msMaxIter = 200, opt = "optim"))
+```{r run-models, cache=T}
+dapaLogLin <- lmer(
+  log(COBS) ~ (TAD + ITAD)*ADM + D_s + AGE_c + WEIGHT_c + GENDER + 
+    (1|ID),
+  data=dapa,
+  REML = F
+)
 
-dapa$predLin <- predict(dapaLin)
+dapaLogNormal <- glmer(
+  COBS ~ (TAD + LTAD)*ADM + D_s + AGE_c + WEIGHT_c + GENDER + 
+    (1|ID),
+  family = gaussian(link="log"),
+  data=dapa,
+  mustart  = dapa$COBS,
+  etastart = log(dapa$COBS),
+  control  = glmerControl(
+    optimizer   = "nloptwrap",
+    optCtrl     = list(algorithm = "NLOPT_LN_BOBYQA", maxeval = 1e5),
+    calc.derivs = FALSE
+  ))
+
+dapaLogGamma <- glmer(
+  COBS ~ (TAD + LTAD)*ADM + D_s + AGE_c + WEIGHT_c + GENDER + 
+    (1|ID),
+  family = Gamma(link="log"),
+  data=dapa,
+  mustart  = dapa$COBS,
+  etastart = log(dapa$COBS),
+  control  = glmerControl(
+    optimizer   = "nloptwrap",
+    optCtrl     = list(algorithm = "NLOPT_LN_BOBYQA", maxeval = 1e5),
+    calc.derivs = FALSE
+  ))
+
+knots <- c(0.5, 2, 5, 10)
+dapaSplineNormal <- glmer(
+  COBS ~ bs(TAD, knots=knots)*ADM + D_s + AGE_c + WEIGHT_c + GENDER + 
+    (1|ID),
+  family = gaussian(link="log"),
+  data = dapa,
+  mustart  = dapa$COBS,
+  etastart = log(dapa$COBS),
+  control  = glmerControl(
+    optimizer   = "nloptwrap",
+    optCtrl     = list(algorithm = "NLOPT_LN_BOBYQA", maxeval = 1e5),
+    calc.derivs = FALSE
+  ))
+
+dapaSplineGamma <- glmer(
+  COBS ~ bs(TAD, knots = knots)*ADM + D_s + AGE_c + WEIGHT_c + GENDER + 
+    (1|ID),
+  family = Gamma(link="log"),
+  data = dapa,
+  mustart  = dapa$COBS,
+  etastart = log(dapa$COBS),
+  control  = glmerControl(
+    optimizer   = "nloptwrap",
+    optCtrl     = list(algorithm = "NLOPT_LN_BOBYQA", maxeval = 1e5),
+    calc.derivs = FALSE
+  ))
 
 # use NLMM from textbook for IV
 # use model from sources for Oral 
@@ -182,96 +222,182 @@ pkModelHelper <- function(FORMULATION, D, TAD, AGE, WEIGHT, GENDER, ka, F,
   )
 }
 dapaNL <- nlme(
-  model = COBS ~ pkModelHelper(FORMULATION, D, TAD, AGE, WEIGHT, GENDER_NUM, 
+  model = COBS ~ pkModelHelper(FORMULATION, D, TAD, AGE_c, WEIGHT_c, GENDER_NUM, 
                                ka, F, V, theta1, theta2, theta3, theta4),
 
   fixed = ka + F + theta1 + theta2 + theta3 + theta4 + V ~ 1,
-  random = pdDiag(V ~ 1),
+  random = pdDiag(theta1 + V ~ 1),
   groups = ~ ID,
-  start = c(ka = 1, F = 0.8, theta1 = 1, theta2 = 0, theta3 = 0, theta4 = 0, V = 40),
+  start = c(ka = 1, F = 1, theta1 = 1, theta2 = 0, theta3 = 0, theta4 = 0, V = 40),
   data = dapa,
   method = "ML",
   control = nlmeControl(pnlsTol = 0.01, maxIter = 200, msMaxIter = 200)
 )
-
 ```
 
-The `lme` and `nlme` package was used to find solutions for the linear and non-linear models respectively, using the maximum-likelihood method for consistency of likelihood-based metric comparisons.
+```{r predict}
+# bias correction for log-transformed model
+dapa$predLogLin <- exp(predict(dapaLogLin) + 0.5*sigma(dapaLogLin)^2)
+
+dapa$predLogNormal <- predict(dapaLogNormal, type="response")
+
+dapa$predLogGamma <- predict(dapaLogGamma, type="response")
+
+dapa$predSplineNormal <- predict(dapaSplineNormal, type="response")
+
+dapa$predSplineGamma <- predict(dapaSplineGamma, type="response")
+
+dapa$predNL <- predict(dapaNL)
+```
+
+The `lme4` and `nlme` packages were used to find solutions for the generalized linear mixed models and non-linear models respectively, using the maximum-likelihood method for consistency of likelihood-based metric comparisons.
 
 ## Results
 
-```{r compare-models, fig.pos = "H", fig.align='center', fig.cap="Model Comparison Metrics"}
-dapa$predNL <- predict(dapaNL)
+Of the six models compared in this work, the non-linear PK model peformed the best across the board, with the second lowest AIC and highest $R^2$ and root-mean-squared-error, indicating that the predictive power of this model trumps the remaining linear models. It is worth noting that the addition of splines to the `spline-gamma` model resulted in the lowest log-likelihood and thus the truly lowest AIC; this is due to the data having a highly right skewed profile, with concentrations under 1 $\mu g/L$ observed after ~10 hours for a good portion of the subjects. The normal-distributed models assume a constant variance across all time points (i.e. $\text{Var}[Y_{ij} | b_i] = \sigma_\varepsilon^2$), meaning that early spikes in concentration having more variance across subjects forces the variance estimate much higher than for the gamma-distributed models, which can account for this heteroscedasticity via the proportional variance assumption: $\text{Var}[Y_{ij} | b_i] = \phi\mu^2_{ij}$.
 
-dapa$sqeLin <- (dapa$COBS_adj - dapa$predLin)^2
-dapa$sqeNL <- (dapa$COBS_adj - dapa$predNL)^2
-dapa$ss <- (dapa$COBS_adj - mean(dapa$COBS_adj))^2
+```{r compare-models, fig.env="figure*", fig.pos="t", fig.align='center', fig.cap="Model Comparison Metrics"}
+fmt_num <- function(x, digits = 2) formatC(x, format = "f", digits = digits)
+rmse <- function(y, yhat) sqrt(mean((y - yhat)^2))
+r2 <- function(y, yhat) 1 - sum((y - yhat)^2) / sum((y - mean(y))^2)
 
-rmseLin <- sqrt(mean(dapa$sqeLin))
-rmseNL <- sqrt(mean(dapa$sqeNL))
-
-r2Lin <- 1 - sum(dapa$sqeLin)/sum(dapa$ss) 
-r2NL <- 1 - sum(dapa$sqeNL)/sum(dapa$ss) 
-
-comp_df <- data.frame(
-  Linear.Model = c(AIC = AIC(dapaLin), Log.Lik = logLik(dapaLin), RMSE = rmseLin, R.squared = r2Lin),
-  NonLinear.Model = c(AIC = AIC(dapaNL), Log.Lik = logLik(dapaNL), RMSE = rmseNL, R.squared = r2NL)
+metrics <- data.frame(
+  Metric = c("AIC", "Log-Lik", "$N$ params", "$\\sqrt{MSE}$", "$R^2$"),
+  `Log-Linear` = c(
+    "-",
+    "-",
+    attr(logLik(dapaLogLin), "df"),
+    fmt_num(rmse(dapa$COBS, dapa$predLogLin), 2),
+    fmt_num(r2(dapa$COBS, dapa$predLogLin), 4)
+  ),
+  `Log-Normal` = c(
+    fmt_num(AIC(dapaLogNormal), 1),
+    fmt_num(logLik(dapaLogNormal), 1),
+    attr(logLik(dapaLogNormal), "df"),
+    fmt_num(rmse(dapa$COBS, dapa$predLogNormal), 2),
+    fmt_num(r2(dapa$COBS, dapa$predLogNormal), 4)
+  ),
+  `Log-Gamma` = c(
+    fmt_num(AIC(dapaLogGamma), 1),
+    fmt_num(logLik(dapaLogGamma), 1),
+    attr(logLik(dapaLogGamma), "df"),
+    fmt_num(rmse(dapa$COBS, dapa$predLogGamma), 2),
+    fmt_num(r2(dapa$COBS, dapa$predLogGamma), 4)
+  ),
+  `Spline-Normal` = c(
+    fmt_num(AIC(dapaSplineNormal), 1),
+    fmt_num(logLik(dapaSplineNormal), 1),
+    attr(logLik(dapaSplineNormal), "df"),
+    fmt_num(rmse(dapa$COBS, dapa$predSplineNormal), 2),
+    fmt_num(r2(dapa$COBS, dapa$predSplineNormal), 4)
+  ),
+  `Spline-Gamma` = c(
+    fmt_num(AIC(dapaSplineGamma), 1),
+    fmt_num(logLik(dapaSplineGamma), 1),
+    attr(logLik(dapaSplineGamma), "df"),
+    fmt_num(rmse(dapa$COBS, dapa$predSplineGamma), 2),
+    fmt_num(r2(dapa$COBS, dapa$predSplineGamma), 4)
+  ),
+  `Non-Linear` = c(
+    fmt_num(AIC(dapaNL), 1),
+    fmt_num(logLik(dapaNL), 1),
+    attr(logLik(dapaNL), "df"),
+    fmt_num(sqrt(mean((dapa$COBS - dapa$predNL)^2)), 2),
+    fmt_num(1 - sum((dapa$COBS - dapa$predNL)^2) / sum((dapa$COBS - mean(dapa$COBS))^2), 4)
+  ),
+  check.names = FALSE
 )
 
-comp_df %>%
-  kbl(
-    digits = 3,
-    col.names = c("Linear Model", "Non-Linear Model"),
-    format.args = list(scientific = FALSE, nsmall = 3, big.mark = ","),
-    caption = "Model Comparison Metrics"
+metrics %>%
+  kable(
+    booktabs  = TRUE,
+    escape    = FALSE,   # Allows "$R^2$" math rendering in LaTeX
+    table.envir = "table*",
+    position = "t",
+    align     = c("l", "r", "r", "r", "r", "r", "r"),
+    caption   = "Model Performance Comparison"
   ) %>%
   kable_styling(
-    bootstrap_options = c("striped", "hover", "condensed"),
-    latex_options = c("striped", "hold_position"),
-    full_width = FALSE
+    latex_options = c("striped", "scale_down"),
+    position      = "center"
+  ) %>%
+  row_spec(0, bold = TRUE) %>% 
+  footnote(
+    general = "AIC is omitted for the log-linear model because its likelihood is evaluated on the log-transformed scale.",
+    general_title = "Note: ",
+    footnote_as_chunk = TRUE
   )
 ```
 
-Now referencing \ref{fig:plot-predictions}, ...
+Figure \ref{tab:compare-models} also shows that the `Log-Normal` and `Spline-Normal` models performed quite well, achieving root-mean-squared-errors of under 20 and $R^2$ above 0.94; the `Spline-Normal` model was more parsimonious than the `Log-Normal` (AIC = 12076 vs 12432), indicating that the inclusion of spline terms allowed the model to fit the data significantly better. 
 
-```{r plot-predictions, fig.pos="H", fig.height=10, fig.width=7, fig.cap="BLUPs/EBEs for Linear and Non-linear models"}
-p1 <- ggplot(data = dapa, aes(x = TAD, y = predLin)) +
-  geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") + 
-  stat_summary(aes(group=TREATMENT, color=as.factor(TREATMENT)), fun=mean, geom="line", linewidth=1.2) +
-  scale_color_brewer(palette="Set2") +
-  theme_minimal() +
-  theme(
-    legend.position = "bottom"
-  ) +
-  labs(
-    x = "Time After Dose (Hours)",
-    y = "Predicted Concentration (ug/L)",
-    color = "Treatment Arm",
-    title = "Predicted Concentration Over Time by Subject",
-    subtitle = "Linear Model (Time as Factor)"
-  )
+```{r plot-setup}
+plot_traj <- function(df, y_col, title_txt, subtitle_txt) {
+  sub_expr <- if (is.character(subtitle_txt)) TeX(subtitle_txt) else subtitle_txt
+  
+  ggplot(data = df, aes(x = TAD, y = .data[[y_col]])) +
+    geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") +
+    stat_summary(aes(group = TREATMENT, color = as.factor(TREATMENT)), fun = mean, geom = "line", linewidth = 1.2) +
+    scale_color_brewer(palette = "Set2") +
+    theme_minimal() +
+    guides(color = guide_legend(nrow = 2)) +
+    labs(
+      x        = "Time After Dose",
+      y        = "Concentration",
+      color    = "Treatment Arm",
+      title    = title_txt,
+      subtitle = sub_expr
+    )
+}
 
-p2 <- ggplot(data = dapa, aes(x = TAD, y = predNL)) +
-  geom_line(aes(group = interaction(ID, TREATMENT)), alpha = 0.4, color = "gray") + 
-  stat_summary(aes(group=TREATMENT, color=as.factor(TREATMENT)), fun=mean, geom="line", linewidth=1.2) +
-  scale_color_brewer(palette="Set2") +
-  theme_minimal() +
-  theme(
-    legend.position = "bottom"
-  ) +
-  labs(
-    x = "Time After Dose (Hours)",
-    y = "Predicted Concentration (ug/L)",
-    color = "Treatment Arm",
-    title = "Predicted Concentration Over Time by Subject",
-    subtitle = "Non-Linear Model (Continuous Time)"
-  )
+# --- Plots ---
+p_obs    <- plot_traj(dapa, "COBS",       "Observed Concentration",
+                      "Mean Trajectories by Treatment")
+p_loglin <- plot_traj(dapa, "predLogLin", "Log-Linear Model Predictions",
+                      "$\\log (Y_{ij}) = \\eta_{ij} + \\epsilon_{ij}; \\log (Y_{ij})| b_i \\sim N$")
+p_normal <- plot_traj(dapa, "predLogNormal", "Log-Normal Model Predictions",
+                      "$\\log (\\mu_{ij}) = \\eta_{ij}; Y_{ij}| b_i \\sim N$")
+p_gamma  <- plot_traj(dapa, "predLogGamma",  "Log-Gamma Model Predictions",
+                      "$\\log (\\mu_{ij}) = \\eta_{ij}; Y_{ij}| b_i \\sim Gamma$")
+p_splineN <- plot_traj(dapa, "predSplineNormal", "Spline-Normal Model Predictions",
+                      paste0("Cubic Spline (Knots = ", 
+                             paste(knots, collapse = ", "), 
+                             ")"))
+p_splineG <- plot_traj(dapa, "predSplineGamma", "Spline-Gamma Model Predictions",
+                      paste0("Cubic Spline (Knots = ", 
+                             paste(knots, collapse = ", "), 
+                             ")"))
 
-# Combine side-by-side with a single shared legend at the bottom
-(p1 / p2) + 
-  plot_layout(guides = "collect") & 
+p_nl     <- plot_traj(dapa, "predNL", "Non-Linear Predictions", "1-Cpt NLMM")
+```
+
+In Figure \ref{fig:plot-pred-a}, we see the Empirical Bayes Estimates for the `Non-Linear`, `Log-Normal`, and `Log-Gamma` models.
+
+```{r plot-pred-a, fig.align='center', fig.height=9, fig.width=4, dpi=300, fig.cap="BLUPs/EBEs for Linear and Non-linear models"}
+
+# ((p_nl + p_loglin) / (p_normal + p_gamma) / (p_splineN + p_splineG)) +
+# ((p_nl + p_normal + p_splineN) / (p_loglin + p_gamma + p_splineG)) +
+p_nl / p_normal / p_gamma +
+  plot_layout(guides = "collect") &
   theme(legend.position = "bottom")
 ```
+
+In Figure \ref{fig:plot-pred-b}, we see the Empirical Bayes Estimates for the `log-linear`, `spline-normal`, and `spline-gamma` models.
+
+```{r plot-pred-b, fig.align='center', fig.height=9, fig.width=4, dpi=300, fig.cap="BLUPs/EBEs for Linear and Non-linear models"}
+
+# ((p_nl + p_loglin) / (p_normal + p_gamma) / (p_splineN + p_splineG)) +
+# ((p_nl + p_normal + p_splineN) / (p_loglin + p_gamma + p_splineG)) +
+p_loglin / p_splineN / p_splineG +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+```{r, include=F}
+`%||%` <- function(x, y) if (is.null(x)) y else x
+summary(dapaLogLin)
+```
+
 
 ## Conclusion
 
@@ -287,7 +413,33 @@ Using non-linear mixed effects models proved to significantly improve both model
 ::: {#refs}
 :::
 
-## Code Appendix
+## Appendix
+
+### Model Formulations
+
+\begin{align*}
+  Y_{Bolus}^i &\approx \frac{D}{V_d^i}\exp \bigg( -\frac{CL(\vec{X})}{V_d^i} t \bigg) \\
+  Y_{Oral}^i &\approx \frac{F \cdot D \cdot k_a}{V_d^i \cdot k_a - CL(\vec{X})} \bigg( e^{-\frac{CL(\vec{X})}{ V_d^i}t} - e^{-k_a t} \bigg) \\
+  CL(\vec{X}) &= \theta_1 + \theta_2 X_{Age} + \theta_3 X_{Wt} +\theta_4 X_{Sex} \\
+  V_d^i &\sim \mathcal{N}(\beta_V, \sigma^2_V)
+\end{align*}
+
+
+\begin{align*}
+  \eta^i = \beta_0 &+ \beta_1 t + \beta_2 X_{trt} + \beta_3 (t \times X_{trt}) \\
+  &+ \beta_4 X_{Age} + \beta_5 X_{Wt} + \beta_6 X_{Sex} + b_{0i} + b_{1i} t \\
+  &\text{Where } g(Y^i) = \log(Y^i) = \eta^i + \varepsilon^i \\
+  Y^i = \beta_0 &+ \beta_1 t + \beta_2 t^2 + \beta_3 t^3 \\
+  &+ \beta_4 (t \times X_{trt}) + \beta_5 (t^2 \times X_{trt}) + \beta_6 (t^3 \times X_{trt}) \\
+  &+ \beta_7 X_{Age} + \beta_8 X_{Wt} + \beta_9 X_{Sex} \\
+  &+ \sum_{k=1}^{p} \beta_{9+k} s_k^3 + \sum_{k=1}^{p} \gamma_{k} (s_k^3 \times X_{trt})  \\
+  &+ b_{0i} + b_{1i} t + \varepsilon^i \\
+  &\text{Where } s_k = max(0, x - \xi_k), \xi_k \text{ are knot locations.}
+\end{align*}
+
+\begin{gather}
+\begin{pmatrix} b_{0i} \\ b_{1i} \end{pmatrix} \sim \mathcal{N}\left( \begin{pmatrix} 0 \\ 0 \end{pmatrix}, \begin{pmatrix} \sigma_{b_0}^2 & \rho \sigma_{b_0}\sigma_{b_1} \\ \rho \sigma_{b_0}\sigma_{b_1} & \sigma_{b_1}^2 \end{pmatrix} \right)
+\end{gather}
 
 ```{r, ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
 ```
