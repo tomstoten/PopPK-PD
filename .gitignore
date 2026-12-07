@@ -2,5 +2,6 @@
 .Rhistory
 .RData
 .Ruserdata
-*cache
+*_cache/
 *.log
+*_files/
