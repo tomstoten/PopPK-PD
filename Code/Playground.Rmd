@@ -11,6 +11,12 @@ library(ggplot2)
 library(dplyr)
 library(tidyr)
 library(kableExtra)
+library(brms)
+library(rstan)
+library(cmdstanr)
+library(posterior)
+library(bayesplot)
+library(patchwork)
 
 library(pharmaverseadam)
 library(pharmaversesdtm)
@@ -230,160 +236,96 @@ dapa <- dapa %>%
   ungroup()
 
 # Create new columns for modeling/labeling
-dapa <- dapa %>% mutate(
-  TADf = as.factor(TAD),
-  TREATMENT = paste0(FORMULATION, ": ", D, " ug"),
-  GENDER_NUM = as.numeric(GENDER)
-)
+levels(dapa$FORMULATION)[levels(dapa$FORMULATION) == "IV"] <- "BOLUS"
+dapa <- dapa %>% 
+  mutate(
+    LOGTAD = log(TAD),
+    TADf = as.factor(TAD),
+    TRT = as.factor(FORMULATION),
+    TREATMENT = factor(paste0(FORMULATION, ": ", D / 1000, " mg"), 
+                       levels = c("BOLUS: 5 mg", "ORAL: 5 mg", 
+                                  "ORAL: 10 mg", "ORAL: 25 mg")),
+    D_s = D / 10000,
+    GENDER_NUM = as.numeric(GENDER),
+    AGE_c = AGE - mean(AGE),
+    WEIGHT_c  = WEIGHT - mean(WEIGHT)
+  ) %>%
+  filter(
+    TAD > 0, COBS > 0
+  )
+
 ```
 
 
-```{r dapa-models, fig.height=8, fig.width=9}
-library(patchwork)
-
-# ==============================================================================
-# 1. SPLIT DATASETS BY FORMULATION
-# ==============================================================================
-dapaIV   <- dapa %>% filter(FORMULATION == "IV")
-dapaOral <- dapa %>% filter(FORMULATION == "ORAL")
-
-# ==============================================================================
-# 2. IV FORMULATION WORKFLOW
-# ==============================================================================
-knotsIV <- c(1, 5)
-
-# --- IV Linear Mixed-Effects Model ---
-dapaLinIVSpline <- lmer(
-  COBS_adj ~ bs(TAD, knots = knotsIV) * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
-  data = dapaIV,
-  REML = F
-)
-summary(dapaLinIVSpline)
-AIC(dapaLinIVSpline)
-
-dapaIV$predLinSpline <- predict(dapaLinIVSpline)
-
-dapaLinIVLog <- lmer(
-  log(COBS_adj) ~ TAD * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
-  data = dapaIV,
-  REML = F
-)
-summary(dapaLinIVLog)
-AIC(dapaLinIVLog)
-
-# include bias correction term in predictions from log-scale
-smear <- mean(exp(resid(dapaLinIVLog)))
-dapaIV$predLinLog <- exp(predict(dapaLinIVLog) + smear)
-
-# --- IV Non-Linear Mixed-Effects Model (1-Compartment IV Bolus) ---
-pkNL_IV <- function(D, TAD, AGE, WEIGHT, GENDER, V, theta1, theta2, theta3, theta4) {
-  CL <- theta1 + theta2 * (AGE - 40) + theta3 * (WEIGHT - 70) + theta4 * GENDER
-  (D / V) * exp(-(CL / V) * TAD)
+```{r dapa-models}
+# use NLMM from textbook for IV
+# use model from sources for Oral 
+pkModelHelper <- function(FORMULATION, D, TAD, logka, logitF, logV, logCL){
+  ifelse(
+    FORMULATION == "BOLUS",
+    (D / exp(logV)) * exp(-exp(logCL) * TAD / exp(logV)),
+    (exp(logitF) * D * exp(logka) / (exp(logV) * exp(logka) - exp(logCL))) * 
+      (exp(-exp(logCL) * TAD / exp(logV)) - exp(-exp(logka) * TAD))
+  )
 }
 
-dapaNL_IV <- nlme(
-  model   = COBS ~ pkNL_IV(D, TAD, AGE, WEIGHT, GENDER_NUM, V, theta1, theta2, theta3, theta4),
-  fixed   = theta1 + theta2 + theta3 + theta4 + V ~ 1,
-  random  = pdDiag(V ~ 1),
-  groups  = ~ ID,
-  start   = c(theta1 = 1, theta2 = 0, theta3 = 0, theta4 = 0, V = 40),
-  data    = dapaIV,
-  method  = "ML",
-  control = nlmeControl(pnlsTol = 0.01, maxIter = 200, msMaxIter = 200)
+# optimization is unstable. fix by using multiple starting conditions
+# and filtering out the bad ones
+starts <- list(
+  c(logka = 0, logitF = 1, logCL = 0, logV = 4,
+    AGE_c = 0, WEIGHT_c = 0, GENDER_NUM = 0),
+  c(logka = -1, logitF = 1, logCL = 1, logV = 5,
+    AGE_c = 0, WEIGHT_c = 0, GENDER_NUM = 0),
+  c(logka = -1, logitF = 1, logCL = 0.5, logV = 5,
+    AGE_c = 0, WEIGHT_c = 0, GENDER_NUM = 0),
+  c(logka = 0, logitF = 1, logCL = 0.5, logV = 4,
+    AGE_c = 0, WEIGHT_c = 0, GENDER_NUM = 0),
+  c(logka = 1, logitF = 1, logCL = 1, logV = 5,
+    AGE_c = 0, WEIGHT_c = 0, GENDER_NUM = 0),
+  c(logka = -1, logitF = 1, logCL = 0, logV = 4.5,
+    AGE_c = 0, WEIGHT_c = 0, GENDER_NUM = 0)
 )
-summary(dapaNL_IV)
-AIC(dapaNL_IV)
 
-dapaIV$predNL <- predict(dapaNL_IV)
+multistart_results <- lapply(seq_along(starts), function(i) {
+  cat("Running start profile:", i, "\n")
+  
+  suppressWarnings({
+    tryCatch({ 
+      nlme(
+        model = COBS ~ pkModelHelper(FORMULATION, D, TAD, logka, logitF, logV, logCL),
+        weights = varConstPower(form = ~ fitted(.)),
+        fixed = list(logka + logitF + logV ~ 1, logCL ~ 1 + AGE_c + WEIGHT_c + GENDER_NUM),
+        random = pdDiag(logV ~ 1),
+        groups = ~ ID,
+        start = starts[[i]],
+        data = dapa,
+        method = "ML",
+        control = nlmeControl(pnlsTol = 0.01, maxIter = 1000, msMaxIter = 1000)
+      )
+    }, error = function(e) {
+      cat("  Failed with error:", conditionMessage(e), "\n")
+      NULL
+    })
+  })
+})
 
-# --- IV Performance Metrics ---
-metricsIV <- data.frame(
-  Log.Linear.Model = c(
-    AIC       = "-",
-    RMSE      = sqrt(mean((dapaIV$COBS_adj - dapaIV$predLinLog)^2)),
-    R.squared = 1 - sum((dapaIV$COBS_adj - dapaIV$predLinLog)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2)
-  ),
-  Linear.Spline.Model = c(
-    AIC       = AIC(dapaLinIVSpline),
-    RMSE      = sqrt(mean((dapaIV$COBS_adj - dapaIV$predLinSpline)^2)),
-    R.squared = 1 - sum((dapaIV$COBS_adj - dapaIV$predLinSpline)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2)
-  ),
-  NonLinear.Model = c(
-    AIC       = AIC(dapaNL_IV),
-    RMSE      = sqrt(mean((dapaIV$COBS_adj - dapaIV$predNL)^2)),
-    R.squared = 1 - sum((dapaIV$COBS_adj - dapaIV$predNL)^2) / sum((dapaIV$COBS_adj - mean(dapaIV$COBS_adj))^2)
-  )
-)
-print(metricsIV)
+valid_models <- multistart_results[!sapply(multistart_results, is.null)]
 
-# ==============================================================================
-# 3. ORAL FORMULATION WORKFLOW
-# ==============================================================================
-knotsOral <- c(0.5, 2, 5, 10)
-# --- Oral Linear Mixed-Effects Model ---
-dapaLinOralSpline <- lmer(
-  COBS_adj ~ bs(TAD, knots = knotsOral) * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
-  data = dapaOral,
-  REML = F
-)
-summary(dapaLinOralSpline)
-AIC(dapaLinOralSpline)
-
-dapaOral$predLinSpline <- predict(dapaLinOralSpline)
-
-dapaLinOralLog <- lmer(
-  log(COBS_adj) ~ TAD * OCC + AGE + WEIGHT + GENDER + (TAD | ID),
-  data = dapaOral,
-  REML = F
-)
-summary(dapaLinOralLog)
-AIC(dapaLinOralLog)
-
-
-# include bias correction term in predictions from log-scale
-smear <- mean(exp(resid(dapaLinOralLog)))
-dapaOral$predLinLog <- exp(predict(dapaLinOralLog) + smear)
-
-# --- Oral Non-Linear Mixed-Effects Model (1-Compartment First-Order Absorption) ---
-pkNL_Oral <- function(D, TAD, AGE, WEIGHT, GENDER, ka, V, theta1, theta2, theta3, theta4) {
-  CL <- theta1 + theta2 * (AGE - 40) + theta3 * (WEIGHT - 70) + theta4 * GENDER
-  (D * ka / (V * ka - CL)) * (exp(-(CL / V) * TAD) - exp(-ka * TAD))
+if (length(valid_models) == 0) {
+  stop("All starting configurations failed to converge.")
 }
 
-dapaNL_Oral <- nlme(
-  model   = COBS ~ pkNL_Oral(D, TAD, AGE, WEIGHT, GENDER_NUM, ka, V, theta1, theta2, theta3, theta4),
-  fixed   = ka + theta1 + theta2 + theta3 + theta4 + V ~ 1,
-  random  = pdDiag(V ~ 1),
-  groups  = ~ ID,
-  start   = c(ka = 1, theta1 = 1, theta2 = 0, theta3 = 0, theta4 = 0, V = 50),
-  data    = dapaOral,
-  method  = "ML",
-  control = nlmeControl(pnlsTol = 0.01, maxIter = 200, msMaxIter = 200)
-)
-summary(dapaNL_Oral)
-AIC(dapaNL_Oral)
+# select the model with the highest log-likelihood
+log_likes <- sapply(valid_models, logLik)
+dapaNL <- valid_models[[which.max(log_likes)]]
 
-dapaOral$predNL <- predict(dapaNL_Oral)
+cat("\n--- Optimization Complete ---\n")
+cat("Successful models:", length(valid_models), "out of", length(starts), "\n")
+cat("Highest Log-Likelihood found:", max(log_likes), "\n")
+cat("AIC values:", sapply(valid_models, AIC), "\n")
+print(summary(dapaNL))
 
-# --- Oral Performance Metrics ---
-metricsOral <- data.frame(
-  Log.Linear.Model = c(
-    AIC       = "-",
-    RMSE      = sqrt(mean((dapaOral$COBS_adj - dapaOral$predLinLog)^2)),
-    R.squared = 1 - sum((dapaOral$COBS_adj - dapaOral$predLinLog)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2)
-  ),
-  Linear.Spline.Model = c(
-    AIC       = AIC(dapaLinOralSpline),
-    RMSE      = sqrt(mean((dapaOral$COBS_adj - dapaOral$predLinSpline)^2)),
-    R.squared = 1 - sum((dapaOral$COBS_adj - dapaOral$predLinSpline)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2)
-  ),
-  NonLinear.Model = c(
-    AIC       = AIC(dapaNL_Oral),
-    RMSE      = sqrt(mean((dapaOral$COBS_adj - dapaOral$predNL)^2)),
-    R.squared = 1 - sum((dapaOral$COBS_adj - dapaOral$predNL)^2) / sum((dapaOral$COBS_adj - mean(dapaOral$COBS_adj))^2)
-  )
-)
-print(metricsOral)
+dapa$predNL <- predict(dapaNL)
 
 # ==============================================================================
 # 4. PLOTTING HELPER & SEPARATE FORMULATION PLOTS
@@ -404,35 +346,551 @@ plot_traj <- function(df, y_col, title_txt, subtitle_txt) {
 }
 
 # --- IV Plots ---
-p_iv_obs    <- plot_traj(dapaIV, "COBS",    "IV: Observed Concentration",
+p_obs    <- plot_traj(dapa, "COBS",    "Observed Concentration",
                          "Mean Trajectories by Treatment")
-p_iv_spline <- plot_traj(dapaIV, "predLinSpline", "IV: Linear Spline Model Predictions",
-                         paste0("Cubic Spline (Knots = ", paste(knotsIV, collapse = ", "), ")"))
-p_iv_loglin <- plot_traj(dapaIV, "predLinLog", "IV: Log-Linear Model Predictions",
-                         "Log-Transformed Linear Model")
-p_iv_nl     <- plot_traj(dapaIV, "predNL",  "IV: Non-Linear Predictions",
-                         "1-Cpt IV Bolus NLME")
+p_nl     <- plot_traj(dapa, "predNL",  "Non-Linear Predictions",
+                         "1-Cpt NLME")
 
-((p_iv_obs + p_iv_nl) / (p_iv_loglin + p_iv_spline)) +
-  plot_layout(guides = "collect") &
-  theme(legend.position = "bottom")
-
-# --- Oral Plots ---
-p_oral_obs    <- plot_traj(dapaOral, "COBS", "Oral: Observed Concentration",
-                           "Mean Trajectories by Treatment")
-p_oral_spline <- plot_traj(dapaOral, "predLinSpline", "Oral: Linear Model Predictions", 
-                           paste0("Cubic Spline (Knots = ", 
-                                  paste(knotsOral, collapse = ", "), ")"))
-p_oral_loglin <- plot_traj(dapaOral, "predLinLog", "Oral: Log-Linear Model Predictions",
-                           "Log-Transformed Linear Model")
-p_oral_nl     <- plot_traj(dapaOral, "predNL",  "Oral: Non-Linear Predictions",
-                           "1-Cpt First-Order Absorption NLME")
-
-((p_oral_obs + p_oral_nl) / (p_oral_loglin + p_oral_spline)) +
+p_obs + p_nl +
   plot_layout(guides = "collect") &
   theme(legend.position = "bottom")
 
 ```
+
+
+```{r two-cpt-models}
+
+pk2cptModelHelper <- function(FORMULATION, D, t, logka, f, logv1, logv2, logq, logCL){
+  ka <- exp(logka)
+  ke <- exp(logCL - logv1)
+  kcp <- exp(logq - logv1)
+  kpc <- exp(logq - logv2)
+  ks <- ke + kcp + kpc
+  sq <- sqrt(pmax(ks^2 - 4*ke*kpc, 0))
+  l1 <- (ks + sq) / 2
+  l2 <- (ks - sq) / 2
+  
+  x_iv <- (D / (l1 - l2)) * c(
+    ((l1 - kpc)*exp(-l1*t) + (kpc - l2)*exp(-l2*t)) / exp(logv1),
+    (-kcp*exp(-l1*t) + kcp*exp(-l2*t)) / exp(logv2)
+  )
+  
+  et1 <- exp(-l1*t) - exp(-ka*t)
+  et2 <- exp(-l2*t) - exp(-ka*t)
+  
+  x_oral <- (ka * f * D / (l1 - l2)) * c(
+    (et1 * (l1 - kpc) / (ka - l1) + et2 * (kpc - l2) / (ka - l2)) / exp(logv1),
+    (et1 * (-kcp) / (ka - l1) + et2 * (kcp) / (ka - l2)) / exp(logv2)
+  )
+  
+  ifelse(FORMULATION == "BOLUS", x_iv, x_oral)
+}
+
+# optimization is unstable. fix by using multiple starting conditions
+# and filtering out the bad ones
+starts <- list(
+  c(logka = 1, f = 0.7, logCL = 5, logv1 = 3, logv2 = 2, logq = 2),
+  c(logka = 1, f = 0.7, logCL = 4, logv1 = 3, logv2 = 2, logq = 2),
+  c(logka = 1, f = 0.7, logCL = 4, logv1 = 4, logv2 = 4, logq = 2),
+  c(logka = 1, f = 0.7, logCL = 4, logv1 = 5, logv2 = 4, logq = 2)
+)
+
+multistart_results <- lapply(seq_along(starts), function(i) {
+  cat("Running start profile:", i, "\n")
+  
+  suppressWarnings({
+    tryCatch({ 
+      nlme(
+        model = COBS ~ pk2cptModelHelper(
+          FORMULATION, D, TAD, logka, f, logv1, logv2, logq, logCL),
+        weights = varConstPower(form = ~ fitted(.)),
+        fixed = list(logka + f + logv1 + logv2 + logq + logCL ~ 1),
+        random = pdDiag(logCL + logv1 + logv2 ~ 1),
+        groups = ~ ID,
+        start = starts[[i]],
+        data = dapa,
+        method = "ML",
+        control = nlmeControl(pnlsTol = 0.01, maxIter = 1000, msMaxIter = 1000)
+      )
+    }, error = function(e) {
+      cat("  Failed with error:", conditionMessage(e), "\n")
+      NULL
+    })
+  })
+})
+
+valid_models <- multistart_results[!sapply(multistart_results, is.null)]
+
+if (length(valid_models) == 0) {
+  stop("All starting configurations failed to converge.")
+}
+
+# select the model with the highest log-likelihood
+log_likes <- sapply(valid_models, logLik)
+dapaNL2 <- valid_models[[which.max(log_likes)]]
+
+cat("\n--- Optimization Complete ---\n")
+cat("Successful models:", length(valid_models), "out of", length(starts), "\n")
+cat("Highest Log-Likelihood found:", max(log_likes), "\n")
+cat("AIC values:", sapply(valid_models, AIC), "\n")
+print(summary(dapaNL2))
+
+dapa$predNL2 <- predict(dapaNL2)
+
+# ==============================================================================
+# 4. PLOTTING HELPER & SEPARATE FORMULATION PLOTS
+# ==============================================================================
+plot_traj <- function(df, y_col, title_txt, subtitle_txt) {
+  ggplot(data = df, aes(x = TAD, y = .data[[y_col]])) +
+    geom_line(aes(group = interaction(ID, OCC)), alpha = 0.4, color = "gray") +
+    stat_summary(aes(group = OCC, color = as.factor(OCC)), fun = mean, geom = "line", linewidth = 1.2) +
+    scale_color_brewer(palette = "Set2") +
+    theme_minimal() +
+    labs(
+      x        = "Time After Dose",
+      y        = "Concentration",
+      color    = "Treatment Arm",
+      title    = title_txt,
+      subtitle = subtitle_txt
+    )
+}
+
+p_obs    <- plot_traj(dapa, "COBS",    "Observed Concentration",
+                         "Mean Trajectories by Treatment")
+p_nl2     <- plot_traj(dapa, "predNL2",  "Non-Linear Predictions",
+                         "2-Cpt NLME")
+
+p_obs + p_nl2 +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+```{r bayes-analysis}
+dapa_stan <- dapa %>%
+  mutate(is_bolus = as.integer(FORMULATION == "BOLUS"))
+
+pk2cpt_bayes_fn <- stanvar(
+  block = "functions",
+  scode = "
+  real pk2cpt_conc(int is_bolus, real D, real t,
+                   real ka, real f, real v1, real v2, real q, real CL) {
+    real ke  = CL / v1;
+    real kcp = q  / v1;
+    real kpc = q  / v2;
+
+    real ks   = ke + kcp + kpc;
+    real disc = fmax(ks * ks - 4.0 * ke * kpc, 0.0);
+    real sq   = sqrt(disc);
+    real l1   = 0.5 * (ks + sq);
+    real l2   = 0.5 * (ks - sq);
+
+    real dl_raw  = l1 - l2;
+    real denom_l = abs(dl_raw) < 1e-8 ? (dl_raw >= 0 ? 1e-8 : -1e-8) : dl_raw;
+
+    real a1;
+    if (is_bolus == 1) {
+      a1 = (D / denom_l) * (
+        (l1 - kpc) * exp(-l1 * t) + (kpc - l2) * exp(-l2 * t)
+      );
+    } else {
+      real et1 = exp(-l1 * t) - exp(-ka * t);
+      real et2 = exp(-l2 * t) - exp(-ka * t);
+
+      real d1_raw = ka - l1;
+      real d2_raw = ka - l2;
+      real d1 = abs(d1_raw) < 1e-8 ? (d1_raw >= 0 ? 1e-8 : -1e-8) : d1_raw;
+      real d2 = abs(d2_raw) < 1e-8 ? (d2_raw >= 0 ? 1e-8 : -1e-8) : d2_raw;
+
+      a1 = (ka * f * D / denom_l) * (
+        et1 * (l1 - kpc) / d1 + et2 * (kpc - l2) / d2
+      );
+    }
+
+    return a1 / v1;
+  }
+  "
+)
+
+# Positive non-linear parameters with bounds and random effect on CL
+bform_2cpt_pos <- bf(
+  COBS ~ pk2cpt_conc(is_bolus, D, TAD, ka, f, v1, v2, q, CL),
+  ka ~ 1,
+  f  ~ 1,
+  v1 ~ 1,
+  v2 ~ 1,
+  q  ~ 1,
+  CL ~ 1 + (1 | ID),
+  nl = TRUE
+)
+
+
+### Prior Selection
+
+# Non-informative
+priors_2cpt_noninf <- c(
+  prior(normal(10, 100), nlpar = "ka", lb=0),
+  prior(beta(1, 1),      nlpar = "f", lb=0, ub=1),
+  prior(normal(10, 100), nlpar = "v1", lb=0),
+  prior(normal(10, 100), nlpar = "v2", lb=0),
+  prior(normal(10, 100), nlpar = "q", lb=0),
+  prior(normal(10, 100), nlpar = "CL", lb=0),
+  # prior(exponential(2), class = "sd", nlpar = "v1"),
+  # prior(exponential(2), class = "sd", nlpar = "v2"),
+  prior(exponential(2), class = "sd", nlpar = "CL")
+)
+
+# Weakly-informative
+priors_2cpt_weak <- c(
+  prior(normal(3, 10),   nlpar = "ka", lb=0),
+  prior(beta(3.9, 1.1),  nlpar = "f", lb=0, ub=1),
+  prior(normal(50, 10),  nlpar = "v1", lb=0),
+  prior(normal(150, 10), nlpar = "v2", lb=0),
+  prior(normal(7, 10),   nlpar = "q", lb=0),
+  prior(normal(20, 10),  nlpar = "CL", lb=0),
+  prior(exponential(1), class = "sd", nlpar = "v1"),
+  prior(exponential(1), class = "sd", nlpar = "v2"),
+  prior(exponential(1), class = "sd", nlpar = "CL")
+)
+
+# Strongly-informative
+priors_2cpt_strong <- c(
+  prior(normal(3, 3),  nlpar = "ka", lb=0),
+  prior(beta(39, 11),  nlpar = "f",  lb=0, ub=1),
+  prior(normal(50, 5),  nlpar = "v1", lb=0),
+  prior(normal(150, 5),  nlpar = "v2", lb=0),
+  prior(normal(7, 3),  nlpar = "q",  lb=0),
+  prior(normal(20, 3),  nlpar = "CL", lb=0),
+  prior(exponential(0.37), class = "sd", nlpar = "v1"),
+  prior(exponential(0.67), class = "sd", nlpar = "v2"),
+  prior(exponential(0.37), class = "sd", nlpar = "CL")
+)
+
+# set initial values to avoid ill-conditioned starting points
+inits_2cpt <- function(chain_id) {
+  set.seed(chain_id)
+  j <- function(x, s) array(x * exp(rnorm(1, 0, s)), dim = 1)  # vector[1] params
+  list(
+    b_ka  = j(3, .2),
+    b_f   = array(plogis(rnorm(1, 1, .3)), dim = 1),
+    b_v1  = j(50, .2),
+    b_v2  = j(150, .2),
+    b_q   = j(7, .2),
+    b_CL  = j(20, .2),
+    sd_1  = j(2, .2),                      # vector<lower=0>[M_1], M_1 = 1
+    sigma = 20 * exp(rnorm(1, 0, .2))      # real: must be a plain scalar
+  )
+}
+
+# Compile the model
+iter = 2000
+burnin = 250
+fit_2cpt_noninf <- brm(
+  formula  = bform_2cpt_pos,
+  data     = dapa_stan,
+  prior    = priors_2cpt_noninf,
+  stanvars = pk2cpt_bayes_fn,
+  backend  = "cmdstanr",
+  init     = inits_2cpt,
+  chains   = 4,
+  cores    = 4,
+  threads  = threading(2),
+  warmup   = burnin,
+  iter     = iter,
+  save_warmup = TRUE,
+  control  = list(adapt_delta = 0.95)
+)
+
+fit_2cpt_weak <- brm(
+  formula  = bform_2cpt_pos,
+  data     = dapa_stan,
+  prior    = priors_2cpt_weak,
+  stanvars = pk2cpt_bayes_fn,
+  backend  = "cmdstanr",
+  init     = inits_2cpt,
+  chains   = 4,
+  cores    = 4,
+  threads  = threading(2),
+  warmup   = burnin,
+  iter     = iter,
+  save_warmup = TRUE,
+  control  = list(adapt_delta = 0.95)
+)
+
+fit_2cpt_strong <- brm(
+  formula  = bform_2cpt_pos,
+  data     = dapa_stan,
+  prior    = priors_2cpt_strong,
+  stanvars = pk2cpt_bayes_fn,
+  backend  = "cmdstanr",
+  init     = inits_2cpt,
+  chains   = 4,
+  cores    = 4,
+  threads  = threading(2),
+  warmup   = burnin,
+  iter     = iter,
+  save_warmup = TRUE,
+  control  = list(adapt_delta = 0.95)
+)
+
+
+
+### SBC
+
+# set.seed(515)
+# M <- 1000 # number of simulations to complete
+# S <- 1000 # number of posterior iterations to draw
+# n <- 20 # sample size of the study
+# ranks <- numeric(M)
+# for (m in seq_len(M)) {
+#   p_true <- rbeta(1, 2, 2) # Step 1: draw p^(m)
+#   y <- rbinom(1, n, p_true) # Step 2: simulate outcome (i.e., number of events out of 20 based on p_true)
+#   p_post <- rbeta(S, 2 + y, 2 + n - y) # Step 3: Draw S samples from the posterior
+#   ranks[m] <- sum(p_post < p_true) # Step 4: Calculate the rank
+# }
+# hist(ranks, breaks=seq(0,S,length.out=20), main='SBC Rank Histogram', xlab='Rank of Generating Parameter')
+# Step 5: Plot the ranks
+
+### Model Fit
+
+### Convergence Diagnostics
+
+### PPD checks
+
+### Bayesian Interpretations
+
+### Predictive Comparison
+```
+
+```{r resid-plots, echo=F}
+### Gemini 3 used to create code for plotting residual and peak behavior
+
+### Residual plots
+# 1. Pivot predictions to long format, compute residuals, and define phases
+model_cols <- c("predNL", "predNL2")
+
+color_scales <- c(
+        "Observed" = "darkgrey",
+        "1cpt"     = "firebrick",
+        "2cpt"     = "steelblue"
+      )
+
+dapa_residuals <- dapa %>%
+  pivot_longer(
+    cols = all_of(model_cols),
+    names_to = "Model_Raw",
+    values_to = "Prediction"
+  ) %>%
+  mutate(
+    Model = case_when(
+      Model_Raw == "predNL"  ~ "1cpt",
+      Model_Raw == "predNL2" ~ "2cpt"
+    ),
+    Model = factor(
+      Model,
+      levels = c("1cpt", "2cpt")
+    ),
+    Residual = COBS - Prediction
+  )
+
+# 2. Plotting function with peak (left) and tail (right) panels
+plot_residuals_continuous <- function(df, trt_value = "All", peak_end = 2, tail_start = 2) {
+  
+  # Handle overall vs. single-treatment filtering
+  if (is.null(trt_value) || trt_value == "All") {
+    df_trt <- df
+    title_prefix <- "Overall Residual Trends (All Treatments Combined)"
+  } else {
+    df_trt <- df %>% filter(TREATMENT == trt_value)
+    title_prefix <- paste0("Profile Residual Trends - ", trt_value)
+  }
+  
+  # 1. Pre-calculate global LOESS fit across the ENTIRE time range for each model
+  models <- unique(df_trt$Model)
+  
+  loess_grid_list <- map_dfr(models, function(m) {
+    sub_m <- df_trt %>% filter(Model == m)
+    if (nrow(sub_m) < 5) return(NULL)
+    
+    # Fit loess globally on all data for this subset/treatment
+    fit <- loess(Residual ~ TAD, data = sub_m, span = 0.5)
+    
+    # Predict over a dense grid spanning the full time range
+    grid_x <- seq(min(df_trt$TAD), max(df_trt$TAD), length.out = 400)
+    preds  <- predict(fit, newdata = data.frame(TAD = grid_x), se = TRUE)
+    
+    data.frame(
+      Model = m,
+      TAD   = grid_x,
+      Fit   = preds$fit,
+      SE    = preds$se.fit
+    ) %>% mutate(
+      Lower = Fit - 1.96 * SE,
+      Upper = Fit + 1.96 * SE
+    )
+  })
+  
+  # 2. Subset data locally for each window
+  df_peak <- loess_grid_list %>% filter(TAD <= peak_end)
+  df_tail <- loess_grid_list %>% filter(TAD >= tail_start)
+  
+  # 3. Left Plot: Peak Phase View
+  p_peak <- ggplot(df_peak, aes(x = TAD, y = Fit, color = Model, fill = Model)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", linewidth = 0.5) +
+    geom_ribbon(aes(ymin = Lower, ymax = Upper), alpha = 0.15, linetype = 0) +
+    geom_line(linewidth = 0.9) +
+    coord_cartesian(xlim = c(0, peak_end)) +
+    scale_color_manual(values = color_scales) +
+    scale_fill_manual(values = color_scales) +
+    theme_minimal() +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position  = "none"
+    ) +
+    labs(
+      x        = "Time After Dose (Hours)",
+      y        = "Residuals (Obs. - Pred.) - ug/L",
+      title    = paste0("Peak Phase (0-", peak_end, "h)")
+    )
+  
+  # 4. Right Plot: Tail Phase View (Scale numbers only, no axis title text)
+  p_tail <- ggplot(df_tail, aes(x = TAD, y = Fit, color = Model, fill = Model)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", linewidth = 0.5) +
+    geom_ribbon(aes(ymin = Lower, ymax = Upper), alpha = 0.15, linetype = 0) +
+    geom_line(linewidth = 0.9) +
+    coord_cartesian(xlim = c(tail_start, max(loess_grid_list$TAD))) +
+    scale_color_manual(values = color_scales) +
+    scale_fill_manual(values = color_scales) +
+    theme_minimal() +
+    theme(
+      panel.grid.minor = element_blank()
+    ) +
+    labs(
+      x        = "Time After Dose (Hours)",
+      y        = NULL,
+      title    = paste0("Tail Phase (>", tail_start, "h)")
+    )
+  
+  # 5. Combine side-by-side with a shared legend at the bottom
+  combined_plot <- (p_peak | p_tail) + 
+    plot_layout(guides = 'collect') & 
+    theme(
+      legend.position = "bottom",
+      plot.title      = element_text(face = "bold", size = 11)
+    )
+  
+  wrap_elements(combined_plot) +
+    labs(
+      title    = title_prefix,
+      subtitle = paste0("Global LOESS Fit")
+    )
+}
+
+# --- Render Residual Plot ---
+plot_residuals_continuous(dapa_residuals, trt_value = "All", peak_end = 2, tail_start = 10)
+
+```
+
+```{r resid-plots-by-trt, echo=F}
+
+# --- Render Residual Plots by Treatment ---
+unique_treatments <- unique(dapa_residuals$TREATMENT)
+peak_cutoffs <- c(5, 2, 2, 2)
+tail_starts <- c(10, 10, 10, 10)
+i <- 1
+for (trt in unique_treatments) {
+  p <- plot_residuals_continuous(
+    dapa_residuals, 
+    trt,
+    peak_end = peak_cutoffs[[i]],
+    tail_start = tail_starts[[i]])
+  print(p)
+  i <- i+1
+}
+
+```
+
+
+```{r peak-plots, fig.height=7}
+### Peak Trajectories
+# 1. Pivot predictions into long format
+dapa_long <- dapa %>%
+  pivot_longer(
+    cols = c(
+      COBS, predNL, predNL2
+    ),
+    names_to  = "Model",
+    values_to = "Concentration"
+  ) %>%
+  mutate(
+    Model = factor(
+      Model,
+      levels = c(
+        "COBS", "predNL", "predNL2"
+      ),
+      labels = c(
+        "Observed", "1cpt", "2cpt"
+      )
+    ),
+    TREATMENT = factor(
+      TREATMENT, 
+      levels = c("BOLUS: 5 mg", "ORAL: 5 mg", "ORAL: 10 mg", "ORAL: 25 mg")
+    )
+  )
+
+# 2. Plot function for clean mean-only trajectories zoomed into the peak
+plot_peak_grid_means_only <- function(df, t_window = c(0, 2), y_window = NULL) {
+  ggplot(df, aes(x = TAD, y = Concentration, color = Model, linetype = Model)) +
+    # Mean trajectory per model within each treatment arm
+    stat_summary(
+      aes(group = Model),
+      fun       = mean,
+      geom      = "line",
+      linewidth = 1
+    ) +
+    # Observed mean points for direct benchmark comparison
+    stat_summary(
+      data  = filter(df, Model == "Observed"),
+      aes(group = Model),
+      fun   = mean,
+      geom  = "point",
+      size  = 2
+    ) +
+    facet_wrap(~ TREATMENT, ncol = 2, nrow = 2, scales = "free_y") +
+    coord_cartesian(xlim = t_window, ylim = y_window) +
+    scale_color_manual(values = color_scales) +
+    scale_linetype_manual(
+      values = c(
+        "Observed"  = "solid",
+        "1cpt"      = "dashed",
+        "2cpt"      = "dashed"
+      )
+    ) +
+    theme_minimal() +
+    theme(
+      legend.position  = "bottom",
+      strip.text       = element_text(face = "bold", size = 10),
+      panel.grid.minor = element_blank()
+    ) +
+    guides(color = guide_legend(nrow = 2),
+           linetype = "none") +
+    labs(
+      x        = "Time After Dose (Hours)",
+      y        = "Concentration (ug/L)",
+      color    = "Model",
+      linetype = "Model",
+      title    = "Mean Peak Concentration Trajectories by Treatment Arm",
+      subtitle = paste0("Peak Window: ", t_window[1], "-", t_window[2], " Hours Post-Dose")
+    )
+}
+
+# --- Render Plot (Zoned tightly from 0 to 2 hours) ---
+p_peaks_zoomed <- plot_peak_grid_means_only(dapa_long, t_window = c(0, 2))
+p_peaks_zoomed
+
+### END Gemini 3
+```
+
+
 
 ```{r}
 # 1. Build metricsOral with formatted strings so AIC = "-" doesn't ruin numeric rounding
