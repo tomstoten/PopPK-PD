@@ -13,7 +13,7 @@ documentclass: article
 geometry: margin=0.95in
 classoption:
 - twocolumn
-bibliography: pkpd.bib
+bibliography: ref.bib
 csl: vancouver.csl
 ---
 
