@@ -358,7 +358,7 @@ p_obs + p_nl +
 ```
 
 
-```{r two-cpt-models}
+```{r two-cpt-models, fig.height=8}
 
 pk2cptModelHelper <- function(FORMULATION, D, t, logka, f, logv1, logv2, logq, logCL){
   ka <- exp(logka)
@@ -370,20 +370,24 @@ pk2cptModelHelper <- function(FORMULATION, D, t, logka, f, logv1, logv2, logq, l
   l1 <- (ks + sq) / 2
   l2 <- (ks - sq) / 2
   
-  x_iv <- (D / (l1 - l2)) * c(
-    ((l1 - kpc)*exp(-l1*t) + (kpc - l2)*exp(-l2*t)) / exp(logv1),
-    (-kcp*exp(-l1*t) + kcp*exp(-l2*t)) / exp(logv2)
-  )
-  
-  et1 <- exp(-l1*t) - exp(-ka*t)
-  et2 <- exp(-l2*t) - exp(-ka*t)
-  
-  x_oral <- (ka * f * D / (l1 - l2)) * c(
-    (et1 * (l1 - kpc) / (ka - l1) + et2 * (kpc - l2) / (ka - l2)) / exp(logv1),
-    (et1 * (-kcp) / (ka - l1) + et2 * (kcp) / (ka - l2)) / exp(logv2)
-  )
-  
-  ifelse(FORMULATION == "BOLUS", x_iv, x_oral)
+  e1 <- exp(-l1*t)
+  e2 <- exp(-l2*t)
+  ea <- exp(-ka*t)
+
+  # IV bolus
+  iv1 <- D / (l1 - l2) * ((l1 - kpc)*e1 + (kpc - l2)*e2) / exp(logv1)
+  iv2 <- D / (l1 - l2) * (-kcp*e1 + kcp*e2) / exp(logv2)
+
+  # Oral
+  et1 <- e1 - ea
+  et2 <- e2 - ea
+  or1 <- ka*f*D / (l1 - l2) * (et1*(l1 - kpc)/(ka - l1) + et2*(kpc - l2)/(ka - l2)) / exp(logv1)
+  or2 <- ka*f*D / (l1 - l2) * (-kcp*et1/(ka - l1) + kcp*et2/(ka - l2)) / exp(logv2)
+
+  bolus <- rep_len(FORMULATION == "BOLUS", length(iv1))
+
+  cbind(C1 = ifelse(bolus, iv1, or1),
+        C2 = ifelse(bolus, iv2, or2))
 }
 
 # optimization is unstable. fix by using multiple starting conditions
@@ -402,7 +406,7 @@ multistart_results <- lapply(seq_along(starts), function(i) {
     tryCatch({ 
       nlme(
         model = COBS ~ pk2cptModelHelper(
-          FORMULATION, D, TAD, logka, f, logv1, logv2, logq, logCL),
+          FORMULATION, D, TAD, logka, f, logv1, logv2, logq, logCL)[, "C1"],
         weights = varConstPower(form = ~ fitted(.)),
         fixed = list(logka + f + logv1 + logv2 + logq + logCL ~ 1),
         random = pdDiag(logCL + logv1 + logv2 ~ 1),
@@ -435,7 +439,16 @@ cat("Highest Log-Likelihood found:", max(log_likes), "\n")
 cat("AIC values:", sapply(valid_models, AIC), "\n")
 print(summary(dapaNL2))
 
-dapa$predNL2 <- predict(dapaNL2)
+cf <- coef(dapaNL2)                              # one row per subject
+id <- match(as.character(dapa$ID), rownames(cf))
+
+pred <- pk2cptModelHelper(
+  dapa$FORMULATION, dapa$D, dapa$TAD,
+  cf$logka[id], cf$f[id], cf$logv1[id], cf$logv2[id], cf$logq[id], cf$logCL[id]
+)
+
+dapa$predNL2_C1 <- pred[, "C1"]   # should match fitted(fit)
+dapa$predNL2_C2 <- pred[, "C2"]
 
 # ==============================================================================
 # 4. PLOTTING HELPER & SEPARATE FORMULATION PLOTS
@@ -457,17 +470,28 @@ plot_traj <- function(df, y_col, title_txt, subtitle_txt) {
 
 p_obs    <- plot_traj(dapa, "COBS",    "Observed Concentration",
                          "Mean Trajectories by Treatment")
-p_nl2     <- plot_traj(dapa, "predNL2",  "Non-Linear Predictions",
-                         "2-Cpt NLME")
+p_nl2    <- plot_traj(dapa, "predNL2_C1",  "Non-Linear Predictions",
+                         "2-Cpt NLME (Central)")
+p_nl2_c2 <- plot_traj(dapa, "predNL2_C2",  "Peripheral Cpt Predictions",
+                         "2-Cpt Cpt NLME (Peripheral)")
 
-p_obs + p_nl2 +
+(p_obs + p_nl2) / p_nl2_c2 +
   plot_layout(guides = "collect") &
   theme(legend.position = "bottom")
+
+print(coef(dapaNL2$model$varStruct, unconstrained = FALSE))
 ```
 
 ```{r bayes-analysis}
 dapa_stan <- dapa %>%
   mutate(is_bolus = as.integer(FORMULATION == "BOLUS"))
+
+pk_const_power <- custom_family(
+  name = "pk_const_power",
+  dpars = c("mu", "dc", "dp", "sresid"),
+  lb = c(NA, 0, NA, 0),
+  type = "real"
+)
 
 pk2cpt_bayes_fn <- stanvar(
   block = "functions",
@@ -508,19 +532,27 @@ pk2cpt_bayes_fn <- stanvar(
 
     return a1 / v1;
   }
+  
+  // Constant-power residual error log-PDF
+  real pk_const_power_lpdf(real y, real mu, real dc, real dp, real sresid) {
+    real sd_tot = sresid * (dc + pow(abs(mu), dp));
+    return normal_lpdf(y | mu, sd_tot);
+  }
   "
 )
 
 # Positive non-linear parameters with bounds and random effect on CL
 bform_2cpt_pos <- bf(
-  COBS ~ pk2cpt_conc(is_bolus, D, TAD, ka, f, v1, v2, q, CL),
-  ka ~ 1,
-  f  ~ 1,
-  v1 ~ 1,
-  v2 ~ 1,
-  q  ~ 1,
-  CL ~ 1 + (1 | ID),
-  nl = TRUE
+  COBS ~ pk2cpt_conc(is_bolus, D, TAD, exp(logka), f, exp(logv1), 
+                     exp(logv2), exp(logq), exp(logCL)),
+  logka ~ 1,
+  f     ~ 1,
+  logv1 ~ 1 + (1 | ID),
+  logv2 ~ 1 + (1 | ID),
+  logq  ~ 1,
+  logCL ~ 1 + (1 | ID),
+  nl = TRUE,
+  family = pk_const_power
 )
 
 
@@ -528,62 +560,83 @@ bform_2cpt_pos <- bf(
 
 # Non-informative
 priors_2cpt_noninf <- c(
-  prior(normal(10, 100), nlpar = "ka", lb=0),
-  prior(beta(1, 1),      nlpar = "f", lb=0, ub=1),
-  prior(normal(10, 100), nlpar = "v1", lb=0),
-  prior(normal(10, 100), nlpar = "v2", lb=0),
-  prior(normal(10, 100), nlpar = "q", lb=0),
-  prior(normal(10, 100), nlpar = "CL", lb=0),
-  # prior(exponential(2), class = "sd", nlpar = "v1"),
-  # prior(exponential(2), class = "sd", nlpar = "v2"),
-  prior(exponential(2), class = "sd", nlpar = "CL")
+  prior(normal(0, 10), nlpar = "logka"),
+  prior(beta(1, 1),    nlpar = "f", lb=0, ub=1),
+  prior(normal(0, 10), nlpar = "logv1"),
+  prior(normal(0, 10), nlpar = "logv2"),
+  prior(normal(0, 10), nlpar = "logq"),
+  prior(normal(0, 10), nlpar = "logCL"),
+  # Random effects
+  prior(student_t(3, 0, 2), class = "sd", nlpar = "logv1"),
+  prior(student_t(3, 0, 2), class = "sd", nlpar = "logv2"),
+  prior(student_t(3, 0, 2), class = "sd", nlpar = "logCL"),
+  # Error params
+  prior(normal(0, 10),       class = "dc"),
+  prior(normal(1, 10),       class = "dp"),
+  prior(student_t(3, 0, 20), class = "sresid")
 )
 
 # Weakly-informative
 priors_2cpt_weak <- c(
-  prior(normal(3, 10),   nlpar = "ka", lb=0),
-  prior(beta(3.9, 1.1),  nlpar = "f", lb=0, ub=1),
-  prior(normal(50, 10),  nlpar = "v1", lb=0),
-  prior(normal(150, 10), nlpar = "v2", lb=0),
-  prior(normal(7, 10),   nlpar = "q", lb=0),
-  prior(normal(20, 10),  nlpar = "CL", lb=0),
-  prior(exponential(1), class = "sd", nlpar = "v1"),
-  prior(exponential(1), class = "sd", nlpar = "v2"),
-  prior(exponential(1), class = "sd", nlpar = "CL")
+  prior(normal(log(3), 5),   nlpar = "logka"),
+  prior(beta(3.9, 1.1),      nlpar = "f", lb=0, ub=1),
+  prior(normal(log(50), 5),  nlpar = "logv1"),
+  prior(normal(log(150), 5), nlpar = "logv2"),
+  prior(normal(log(7), 5),   nlpar = "logq"),
+  prior(normal(log(20), 5),  nlpar = "logCL"),
+  # Random effects
+  prior(student_t(3, 0, 1), class = "sd", nlpar = "logv1"),
+  prior(student_t(3, 0, 1), class = "sd", nlpar = "logv2"),
+  prior(student_t(3, 0, 1), class = "sd", nlpar = "logCL"),
+  # Error params
+  prior(normal(0, 5),        class = "dc"),
+  prior(normal(1, 5),        class = "dp"),
+  prior(student_t(3, 0, 10),  class = "sresid")
 )
 
 # Strongly-informative
 priors_2cpt_strong <- c(
-  prior(normal(3, 3),  nlpar = "ka", lb=0),
-  prior(beta(39, 11),  nlpar = "f",  lb=0, ub=1),
-  prior(normal(50, 5),  nlpar = "v1", lb=0),
-  prior(normal(150, 5),  nlpar = "v2", lb=0),
-  prior(normal(7, 3),  nlpar = "q",  lb=0),
-  prior(normal(20, 3),  nlpar = "CL", lb=0),
-  prior(exponential(0.37), class = "sd", nlpar = "v1"),
-  prior(exponential(0.67), class = "sd", nlpar = "v2"),
-  prior(exponential(0.37), class = "sd", nlpar = "CL")
+  prior(normal(log(3), 2),   nlpar = "logka"),
+  prior(beta(39, 11),        nlpar = "f", lb=0, ub=1),
+  prior(normal(log(50), 2),  nlpar = "logv1"),
+  prior(normal(log(150), 2), nlpar = "logv2"),
+  prior(normal(log(7), 2),   nlpar = "logq"),
+  prior(normal(log(20), 2),  nlpar = "logCL"),
+  # Random effects
+  prior(student_t(3, 0, 0.5), class = "sd", nlpar = "logv1"),
+  prior(student_t(3, 0, 0.5), class = "sd", nlpar = "logv2"),
+  prior(student_t(3, 0, 0.5), class = "sd", nlpar = "logCL"),
+  # Error params
+  prior(normal(0, 1),         class = "dc"),
+  prior(normal(1, 1),         class = "dp"),
+  prior(student_t(3, 0, 2.5), class = "sresid")
 )
+
+### Model Fit
 
 # set initial values to avoid ill-conditioned starting points
 inits_2cpt <- function(chain_id) {
   set.seed(chain_id)
   j <- function(x, s) array(x * exp(rnorm(1, 0, s)), dim = 1)  # vector[1] params
   list(
-    b_ka  = j(3, .2),
     b_f   = array(plogis(rnorm(1, 1, .3)), dim = 1),
-    b_v1  = j(50, .2),
-    b_v2  = j(150, .2),
-    b_q   = j(7, .2),
-    b_CL  = j(20, .2),
-    sd_1  = j(2, .2),                      # vector<lower=0>[M_1], M_1 = 1
-    sigma = 20 * exp(rnorm(1, 0, .2))      # real: must be a plain scalar
+    b_logka  = j(log(3),   .2),
+    b_logv1  = j(log(50),  .2),
+    b_logv2  = j(log(150), .2),
+    b_logq   = j(log(7),   .2),
+    b_logCL  = j(log(20),  .2),
+    sd_1   = j(0.4, 0.2),
+    sd_2   = j(0.4, 0.2),
+    sd_3   = j(0.7, 0.2),
+    dc     = rnorm(1, 2, .2),
+    dp     = rnorm(1, 1, .2),
+    sresid = rnorm(1, 2, .2)
   )
 }
 
 # Compile the model
-iter = 2000
-burnin = 250
+iter = 5000
+burnin = 1000
 fit_2cpt_noninf <- brm(
   formula  = bform_2cpt_pos,
   data     = dapa_stan,
@@ -632,33 +685,17 @@ fit_2cpt_strong <- brm(
   control  = list(adapt_delta = 0.95)
 )
 
-
-
-### SBC
-
-# set.seed(515)
-# M <- 1000 # number of simulations to complete
-# S <- 1000 # number of posterior iterations to draw
-# n <- 20 # sample size of the study
-# ranks <- numeric(M)
-# for (m in seq_len(M)) {
-#   p_true <- rbeta(1, 2, 2) # Step 1: draw p^(m)
-#   y <- rbinom(1, n, p_true) # Step 2: simulate outcome (i.e., number of events out of 20 based on p_true)
-#   p_post <- rbeta(S, 2 + y, 2 + n - y) # Step 3: Draw S samples from the posterior
-#   ranks[m] <- sum(p_post < p_true) # Step 4: Calculate the rank
-# }
-# hist(ranks, breaks=seq(0,S,length.out=20), main='SBC Rank Histogram', xlab='Rank of Generating Parameter')
-# Step 5: Plot the ranks
-
-### Model Fit
-
 ### Convergence Diagnostics
 
 ### PPD checks
 
+
+
 ### Bayesian Interpretations
 
 ### Predictive Comparison
+
+
 ```
 
 ```{r resid-plots, echo=F}

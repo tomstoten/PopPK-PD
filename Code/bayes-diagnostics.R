@@ -11,9 +11,9 @@ library(purrr)
 library(tibble)
 library(ggplot2)
 
-# prior <- "Noninformative"
+prior <- "Noninformative"
 # prior <- "Weak"
-prior <- "Strong"
+# prior <- "Strong"
 
 if(prior == "Noninformative"){
   fit <- fit_2cpt_noninf
@@ -46,7 +46,8 @@ ggsave <- function(..., bg = "white") ggplot2::ggsave(..., bg = bg)
 all_vars  <- variables(as_draws_array(fit))
 main_pars <- intersect(
   c("b_ka_Intercept", "b_f_Intercept", "b_v1_Intercept", "b_v2_Intercept",
-    "b_q_Intercept", "b_CL_Intercept", "sd_ID__CL_Intercept", "sigma"),
+    "b_q_Intercept", "b_CL_Intercept", "sd_ID__CL_Intercept",
+    "sd_ID__v1_Intercept", "sd_ID__v2_Intercept", "dc", "dp", "sresid"),
   all_vars
 )
 pars <- c(main_pars, "lp__")
