@@ -6,7 +6,7 @@ Repository for comparing non-linear PK models to linear model fits, and performi
 
 You can access and read the complete study here:
 
-* **[View Final Report (PDF)](./Reports/PK.pdf)**
+* **[View Final Report (PDF)](./Reports/1-PK/PK.pdf)**
 
 ---
 
